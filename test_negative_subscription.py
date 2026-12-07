@@ -897,6 +897,11 @@ class ProductionRegression(unittest.TestCase):
 
 
 class QueueWriteConflictRegression(unittest.TestCase):
+    def setUp(self):
+        sleeper = patch('negative_queue.time.sleep')
+        sleeper.start()
+        self.addCleanup(sleeper.stop)
+
     def queue(self):
         from negative_queue import Queue
         return Queue.__new__(Queue)
@@ -920,13 +925,13 @@ class QueueWriteConflictRegression(unittest.TestCase):
         with self.assertRaises(QueueHTTPError):q.put('jobs/job.json',value,'old-blob')
         self.assertEqual(q.request.call_count,1)
 
-    def test_second_conflict_and_nonconflict_errors_are_not_retried(self):
+    def test_conflicts_are_bounded_and_nonconflict_errors_are_not_retried(self):
         from negative_queue import QueueHTTPError
         for status in [409,422,403]:
             q=self.queue();q.get=MagicMock(return_value=({},'old-blob'))
             q.request=MagicMock(side_effect=QueueHTTPError('PUT',status,'REQ:3'))
             with self.assertRaises(QueueHTTPError):q.put('jobs/job.json',{},'old-blob')
-            self.assertEqual(q.request.call_count,2 if status==409 else 1)
+            self.assertEqual(q.request.call_count,5 if status==409 else 1)
         q=self.queue();q.request=MagicMock(side_effect=RuntimeError('network unknown'))
         with self.assertRaises(RuntimeError):q.put('jobs/job.json',{},'old-blob')
         self.assertEqual(q.request.call_count,1)

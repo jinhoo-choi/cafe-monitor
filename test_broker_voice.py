@@ -1,6 +1,7 @@
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import broker_voice_collect as collector
 
@@ -28,6 +29,12 @@ class Page:
 
     def get_by_text(self, *args):
         return SimpleNamespace(count=lambda: 1, is_visible=lambda: True)
+
+    def set_default_timeout(self, timeout):
+        self.timeout = timeout
+
+    def set_default_navigation_timeout(self, timeout):
+        self.navigation_timeout = timeout
 
 
 class Sources:
@@ -122,6 +129,37 @@ class CollectorTests(unittest.TestCase):
         sources = Sources()
         self.collect(sources)
         self.assertEqual(sources.board_queries,{b["id"] for b in sources.CAFES})
+
+    def test_deadline_stops_discovery_without_advancing_success(self):
+        sources = Sources()
+        with patch('broker_voice_collect.time.monotonic', return_value=100):
+            records, counts = collector.candidates(Browser(), sources, {}, NOW, None, deadline=100)
+        self.assertFalse(records)
+        self.assertFalse(sources.detail_urls)
+        self.assertTrue(all(s['failed'] and s['deadlineExceeded'] for s in counts.values()))
+
+    def test_deadline_after_discovery_does_not_mark_unread_articles_cached(self):
+        state = {}
+        # All aliases finish discovery, then the article budget expires.
+        calls = sum(len(a) for a in collector.ALIASES.values())
+        with patch('broker_voice_collect.time.monotonic', side_effect=[0]*calls+[100]):
+            records, counts = collector.candidates(Browser(), Sources(), state, NOW, None, deadline=100)
+        self.assertFalse(state)
+        self.assertFalse(records)
+        self.assertEqual(counts['KIS/blog']['failed'], 1)
+
+    def test_snapshot_batches_preserve_old_names_and_all_references(self):
+        import hashlib
+        import json
+        index = {}
+        state = {'key': {'checked': NOW.date().isoformat()}}
+        pending = {str(i): {'sourceId': str(i), 'on': '2026-11-27'} for i in range(25)}
+        batches = collector.snapshot_batches(index, state, pending)
+        self.assertEqual(len(index['statePages']), 1)
+        self.assertEqual(len(index['pages']), 3)
+        self.assertEqual(len(batches), 4)
+        signature = hashlib.sha256(json.dumps(sorted(state.items()), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        self.assertEqual(index['statePages'], [signature])
 
 
 if __name__ == "__main__":

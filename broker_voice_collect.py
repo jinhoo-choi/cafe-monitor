@@ -5,10 +5,14 @@ import hashlib
 import json
 import os
 import re
+import time
 from datetime import date, datetime, timedelta
 from urllib.parse import urlsplit
 
-from negative_queue import Queue
+from negative_queue import Queue, batch_signature
+
+COLLECTION_BUDGET_SECONDS = 80 * 60
+PAGE_TIMEOUT_MS = 20_000
 
 ALIASES = {
     "KIS": ("한국투자증권", "뱅키스", "한투"),
@@ -56,10 +60,13 @@ def matches(text):
             if any(alias.replace(" ","").casefold() in text_by_issuer.get(issuer,flat) for alias in aliases)]
 
 
-def candidates(browser, bot, state, now, session, last_ok=None, *, board=None):
+def candidates(browser, bot, state, now, session, last_ok=None, *, board=None, deadline=None):
     public = browser.new_context()
     discovery = browser.new_context(storage_state=session) if session else public
     blog, cafe, article = public.new_page(), discovery.new_page(), public.new_page()
+    for page in (blog, cafe, article):
+        page.set_default_timeout(PAGE_TIMEOUT_MS)
+        page.set_default_navigation_timeout(PAGE_TIMEOUT_MS)
     latest, counts = {}, {}
     channel = "cafe" if board else "blog"
     for issuer, aliases in ALIASES.items():
@@ -68,6 +75,10 @@ def candidates(browser, bot, state, now, session, last_ok=None, *, board=None):
         since = datetime.fromisoformat(last)-timedelta(hours=3) if last else now-timedelta(days=7)
         stat["from"] = since.isoformat(timespec="minutes")
         for term in aliases:
+            if deadline is not None and time.monotonic() >= deadline:
+                stat["failed"] += 1
+                stat["deadlineExceeded"] = True
+                break
             try:
                 if board is None:
                     found = bot.search_naver_blog(blog, term)
@@ -101,6 +112,11 @@ def candidates(browser, bot, state, now, session, last_ok=None, *, board=None):
             for channel_stat in matched.values():
                 channel_stat[field] += 1
         previous = state.get(key, {})
+        if deadline is not None and time.monotonic() >= deadline:
+            count("failed")
+            for channel_stat in matched.values():
+                channel_stat["deadlineExceeded"] = True
+            continue
         # No edit marker in Naver lists. Revalidate recent pages once daily and
         # reuse the stored content digest across both slots and all issuers.
         if previous.get("checked") == now.date().isoformat() and previous.get("listTitle") == list_title:
@@ -137,7 +153,20 @@ def candidates(browser, bot, state, now, session, last_ok=None, *, board=None):
     return records, counts
 
 
-def main():
+def snapshot_batches(index, state, pending):
+    batches = {}
+    for kind, rows, size in (("statePages", sorted(state.items()), 150),
+                             ("pages", sorted(pending.values(), key=lambda r: (r["on"], r["sourceId"])), 12)):
+        index[kind] = []
+        for start in range(0, len(rows), size):
+            batch = rows[start:start + size]
+            signature = batch_signature(batch)
+            batches["broker-voice/batches/" + signature + ".json"] = batch
+            index[kind].append(signature)
+    return batches
+
+
+def main(*, stage_only=False):
     # monitor's legacy import requires mail/API variables. Do not pass any real ones.
     for name in ("GMAIL_USER","GMAIL_APP_PW","NOTIFY_EMAIL","CLAUDE_API_KEY"):
         os.environ[name] = ""
@@ -149,6 +178,7 @@ def main():
     old, sha = queue.get(path)
     old = old or {}
     now = datetime.now(bot.KST)
+    deadline = time.monotonic() + COLLECTION_BUDGET_SECONDS
     cutoff = (now.date()-timedelta(days=9)).isoformat()
     state = {}
     pending = {}
@@ -174,9 +204,10 @@ def main():
         local_state = {k:v for k,v in state.items() if k.startswith(prefix)}
         since = cursors.get(source, {} if board else old.get("lastSuccess", {}))
         with sync_playwright() as driver:
-            browser = driver.chromium.launch(headless=True)
+            browser = driver.chromium.launch(headless=True, timeout=30_000)
             try:
-                rows, counts = candidates(browser, bot, local_state, now, session, since, board=board)
+                rows, counts = candidates(browser, bot, local_state, now, session, since,
+                                          board=board, deadline=deadline)
             finally:
                 browser.close()
         return source, local_state, rows, counts
@@ -208,25 +239,32 @@ def main():
         if not stat["failed"] and not stat["unverifiedSearch"]:
             last_ok[channel] = checked
     index["lastSuccess"] = last_ok
-    for kind, rows, size in (("statePages",sorted(state.items()),150),
-                             ("pages",sorted(pending.values(),key=lambda r:(r["on"],r["sourceId"])),12)):
-        index[kind] = []
-        for start in range(0,len(rows),size):
-            batch = rows[start:start+size]
-            signature = hashlib.sha256(json.dumps(batch,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
-            location = "broker-voice/batches/"+signature+".json"
-            if signature not in old.get(kind,[]):
-                current,_ = queue.get(location)
-                if current is None:
-                    queue.put(location,batch)
-            index[kind].append(signature)
-    queue.put(path,index,sha)
-    if queue.get(path)[0] != index:
-        raise RuntimeError("private index readback mismatch")
-    print("verified channels",len(stats),"new revisions",len(revisions),"cafes searched",len(boards),"model calls 0")
+    batches = snapshot_batches(index, state, pending)
+    if stage_only:
+        blob = queue.stage_broker_snapshot(batches, index, sha)
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+            output.write('snapshot_blob=' + blob + '\n')
+    else:
+        queue.put_broker_snapshot(batches, index, sha)
+        if queue.get(path)[0] != index:
+            raise RuntimeError("private index readback mismatch")
+    print("staged channels" if stage_only else "verified channels",len(stats),
+          "new revisions",len(revisions),"cafes searched",len(boards),"model calls 0")
     if all(not s["read"] and not s["cached"] and (s["failed"] or s["unverifiedSearch"]) for s in stats.values()):
         raise RuntimeError("all sources unverified; private diagnostics saved")
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--stage-only', action='store_true')
+    mode.add_argument('--publish-blob')
+    args = parser.parse_args()
+    if args.publish_blob:
+        queue = Queue()
+        queue.preflight()
+        queue.publish_broker_snapshot_blob(args.publish_blob)
+        print('verified broker snapshot; model calls 0')
+    else:
+        main(stage_only=args.stage_only)
