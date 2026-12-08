@@ -18,6 +18,115 @@ from test_negative_verification import fixture, MemoryQueue
 
 
 class ProductionRegression(unittest.TestCase):
+    def test_optional_followup_never_rewrites_legacy_or_active_rounds(self):
+        for status in ('pending','sending','uncertain','delivery_complete','completed'):
+            with self.subTest(status=status):
+                row, sha = self.queue.get(self.queue.path)
+                row['status'] = status
+                if status != 'completed':
+                    row['auxiliary_pending'] = {'previews/'+self.job['job_id']+'.json':{'hash':'unused'}}
+                else:
+                    row.pop('auxiliary_pending', None)
+                self.queue.put(self.queue.path, row, sha)
+                with patch.object(self.queue, 'put') as writes:
+                    bot.repair_pending(self.queue, self.job['job_id'])
+                writes.assert_not_called()
+        self.smtp.assert_not_called()
+
+    def test_optional_409_after_mail_keeps_ack_and_repairs_without_smtp(self):
+        from negative_queue import QueueHTTPError
+        path = 'previews/'+self.job['job_id']+'.json'
+        original = self.queue.put
+        def failing_put(target, value, sha=None):
+            if target == path:
+                self.assertEqual(self.server.sendmail.call_count, 3)
+                raise QueueHTTPError('PUT', 409)
+            return original(target, value, sha)
+        self.assertTrue(bot.consume(self.queue, self.job['job_id']))
+        self.remote_history = self.path.read_bytes()
+        bot.ack(self.queue, self.job['job_id'])
+        with patch.object(self.queue, 'put', side_effect=failing_put):
+            bot.repair_pending(self.queue, self.job['job_id'])
+        row = self.queue.get(self.queue.path)[0]
+        self.assertEqual(set(row['auxiliary_pending']), {path})
+        self.assertEqual(row['status'], 'completed')
+        self.assertTrue(all(v == 'accepted' for v in row['receipts'].values()))
+        # Optional artifact repair is valid after TTL: no analysis, history rewrite or SMTP.
+        row, sha = self.queue.get(self.queue.path)
+        row['expires_at'] = (now()-timedelta(hours=1)).isoformat()
+        original(self.queue.path, row, sha)
+        original('index.json', {'bot_id':bot.BOT_ID, 'jobs':[self.job['job_id']]})
+        with patch.object(bot, 'write_history', side_effect=AssertionError('history replay')):
+            bot.repair_pending(self.queue)
+        repaired = self.queue.get(self.queue.path)[0]
+        self.assertEqual(repaired['auxiliary_pending'], {})
+        self.assertEqual(repaired['status'], 'completed')
+        self.assertTrue(repaired['history_ack'])
+        self.assertEqual(repaired['receipts'], row['receipts'])
+        self.assertEqual(digest(self.queue.get(path)[0]), row['auxiliary_pending'][path]['hash'])
+        self.assertEqual(self.server.sendmail.call_count, 3)
+
+    def test_optional_existing_different_artifact_is_never_overwritten(self):
+        path = 'reviews/'+self.job['job_id']+'.json'
+        existing = {'post_ids':['foreign'], 'retry_next_collection':True}
+        self.queue.put(path, existing)
+        self.assertTrue(bot.consume(self.queue, self.job['job_id']))
+        bot.repair_auxiliary(self.queue, self.job['job_id'])
+        self.assertEqual(self.queue.get(path)[0], existing)
+        self.assertEqual(set(self.queue.get(self.queue.path)[0]['auxiliary_pending']), {path})
+        self.assertEqual(self.server.sendmail.call_count, 3)
+
+    def test_optional_progress_cas_failure_preserves_pending_intent_and_receipts(self):
+        original = self.queue.put
+        def failing_progress(path, value, sha=None):
+            if path == self.queue.path and value.get('status') == 'delivery_complete' and not value.get('auxiliary_pending'):
+                raise RuntimeError('auxiliary metadata CAS conflict')
+            return original(path, value, sha)
+        with patch.object(self.queue, 'put', side_effect=failing_progress):
+            self.assertTrue(bot.consume(self.queue, self.job['job_id']))
+            bot.repair_auxiliary(self.queue, self.job['job_id'])
+        row = self.queue.get(self.queue.path)[0]
+        self.assertEqual(len(row['auxiliary_pending']), 3)
+        self.assertTrue(all(v == 'accepted' for v in row['receipts'].values()))
+        bot.repair_auxiliary(self.queue, self.job['job_id'])
+        self.assertEqual(self.queue.get(self.queue.path)[0]['auxiliary_pending'], {})
+        self.assertEqual(self.server.sendmail.call_count, 3)
+
+    def test_optional_repair_rejects_changed_result_without_overwrite_or_resend(self):
+        original = self.queue.put
+        def fail_artifacts(path, value, sha=None):
+            if not path.startswith('jobs/'):
+                raise RuntimeError('optional store unavailable')
+            return original(path, value, sha)
+        with patch.object(self.queue, 'put', side_effect=fail_artifacts):
+            bot.consume(self.queue, self.job['job_id'])
+        path = 'results/'+self.job['job_id']+'.json'
+        changed, sha = self.queue.get(path)
+        changed['posts'][0]['summary'] += ' changed'
+        original(path, changed, sha)
+        with patch.object(self.queue, 'put', wraps=original) as writes:
+            bot.repair_auxiliary(self.queue, self.job['job_id'])
+        writes.assert_not_called()
+        self.assertEqual(self.server.sendmail.call_count, 3)
+
+    def test_partial_missing_body_sends_verified_issue_and_excludes_hold_from_seen(self):
+        self.job, self.result = fixture(2)
+        self.job.update(mode='production', self_test=False)
+        self.job['input']['seen_hash'] = common.seen_snapshot()[1]
+        for source in self.job['input']['items']:
+            source['dataset'] = 'live'
+        held = self.job['input']['items'][1]
+        held.update(body_status='missing', body_excerpt='')
+        self.result['posts'][1].update(verdict='needs_review', score=None,
+            category='unresolved', urgency='watch', evidence_quotes=[])
+        self.result['groups'] = self.result['groups'][:1]
+        self.rehash(); self.reload_queue()
+        bot.consume(self.queue, self.job['job_id'])
+        self.assertEqual(self.server.sendmail.call_count, 3)
+        self.assertEqual(set(json.loads(self.path.read_text())), {'blog:offline0'})
+        bot.repair_auxiliary(self.queue, self.job['job_id'])
+        self.assertEqual(self.queue.get('reviews/'+self.job['job_id']+'.json')[0]['post_ids'], ['blog:offline1'])
+
     def test_long_contextual_summary_reaches_existing_mail_without_truncation(self):
         from email import message_from_string
         summary=('작성자는 한국투자증권 앱에서 주문을 시도했지만 계속 실패했고, 실제 체결 여부도 확인할 수 없었다고 주장했다. '
@@ -206,6 +315,7 @@ class ProductionRegression(unittest.TestCase):
                 body=mail.get_payload(0).get_payload(decode=True).decode('utf-8')
                 self.assertIn('주문이 계속 실패',body)
                 self.assertNotIn('NAVER_COOKIES_JSON',body)
+            bot.repair_auxiliary(self.queue,self.job['job_id'])
             self.assertIn('NAVER_COOKIES_JSON',self.queue.get('previews/'+self.job['job_id']+'.json')[0]['html'])
             state=self.queue.get(self.queue.path)[0]
             import hashlib
@@ -573,6 +683,7 @@ class ProductionRegression(unittest.TestCase):
         self.assertEqual(self.server.sendmail.call_args.args[1],[bot.ERROR_EMAIL])
         self.assertEqual(json.loads(self.path.read_text()),{})
         self.assertEqual(self.queue.get(self.queue.path)[0]['processed_ids'],[])
+        bot.repair_auxiliary(self.queue,self.job['job_id'])
         self.assertTrue(self.queue.get('reviews/'+self.job['job_id']+'.json')[0]['retry_next_collection'])
 
     def test_non_negative_is_saved_after_gmail_status_mail(self):
@@ -773,6 +884,7 @@ class ProductionRegression(unittest.TestCase):
         bot.consume(queue,job['job_id'])
         saved=json.loads(self.path.read_text())
         self.assertEqual(len(saved),30)
+        bot.repair_auxiliary(queue,job['job_id'])
         held=queue.get('deferred/'+job['job_id']+'.json')[0]['member_post_ids']
         self.assertEqual(len(held),5)
         self.assertFalse(set(held)&set(saved))

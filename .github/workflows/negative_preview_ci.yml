@@ -4,7 +4,7 @@ on:
     branches: [codex/negative-subscription-verification]
     paths: ['negative_*.py','negative_*.json','test_negative_*.py','monitor.py','.github/workflows/*.yml']
   pull_request:
-    branches: [main]
+    branches: [main, codex/broker-voice-queue409]
 permissions:
   contents: read
 jobs:

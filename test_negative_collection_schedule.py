@@ -11,6 +11,30 @@ import negative_collection_schedule as schedule
 
 
 class CollectionScheduleTests(unittest.TestCase):
+    def test_optional_work_is_bounded_after_required_publication_and_ack(self):
+        monitor = yaml.safe_load(Path('.github/workflows/monitor.yml').read_text())
+        steps = monitor['jobs']['monitor']['steps']
+        probe = next(s for s in steps if s.get('id') == 'subscription_cookie_check')
+        self.assertTrue(probe['continue-on-error'])
+        self.assertEqual(probe['timeout-minutes'], 3)
+        fallback = next(s for s in steps if s.get('if') == "steps.subscription_cookie_check.outcome == 'failure'")
+        self.assertIn("Path('naver_cookies.json').unlink", fallback['run'])
+        self.assertNotIn('secrets.', fallback['run'])
+        collect = next(s for s in steps if s.get('run') == 'python negative_subscription.py collect')
+        repair = next(s for s in steps if s.get('run') == 'python negative_subscription.py repair-aux')
+        self.assertLess(steps.index(collect), steps.index(repair))
+        self.assertTrue(repair['continue-on-error'])
+        self.assertEqual(repair['timeout-minutes'], 2)
+        self.assertIn("inputs.dry_run != true", repair['if'])
+        consume = yaml.safe_load(Path('.github/workflows/negative_subscription_consume.yml').read_text())
+        steps = consume['jobs']['consume']['steps']
+        ack = next(s for s in steps if 'python negative_subscription.py ack ' in s.get('run',''))
+        repair = next(s for s in steps if 'python negative_subscription.py repair-aux ' in s.get('run',''))
+        self.assertLess(steps.index(ack), steps.index(repair))
+        self.assertTrue(repair['continue-on-error'])
+        self.assertEqual(repair['timeout-minutes'], 2)
+        self.assertNotIn('GMAIL_APP_PW', repair['env'])
+
     def test_base_hours_after_temporary_window(self):
         for hour in range(24):
             with self.subTest(hour=hour):

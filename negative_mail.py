@@ -377,7 +377,8 @@ def render(job, result, inputs, posts, selected, deferred, production=False, exe
         value['common_keywords'] = []
         alerts.append(value)
     reviews = [_metadata(inputs[identifier], coverage) for identifier, post in posts.items() if post['verdict'] == 'needs_review']
-    instant = datetime.now(KST)
+    instant = (datetime.fromisoformat(job['mail_rendered_at']).astimezone(KST)
+               if job.get('mail_rendered_at') else datetime.now(KST))
     if executive:
         if not alerts:
             raise ValueError('임원용 메일에는 확인된 부정 이슈가 필요합니다.')

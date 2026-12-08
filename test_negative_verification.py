@@ -59,6 +59,73 @@ class MemoryQueue:
 
 
 class VerificationRegression(unittest.TestCase):
+    def test_unverified_auth_skips_protected_cafe_and_keeps_public_source(self):
+        module = MagicMock()
+        module.CAFES = [
+            {'id':'protected','num_id':'100','name':'protected','login_required':True},
+            {'id':'public','num_id':'200','name':'public','login_required':False}]
+        module.get_post_list.return_value = []
+        module.get_blog_post_list.return_value = []
+        queue = MemoryQueue(*fixture())
+        with patch.object(bot,'collector',return_value=module), \
+             patch.object(bot,'collector_auth',return_value=(False,'unknown',False)), \
+             patch('playwright.sync_api.sync_playwright'), \
+             patch.dict(os.environ,{'GITHUB_RUN_ID':'partial-auth'}):
+            bot.collect(queue)
+        coverage = queue.get('jobs/negative-verification-partial-auth.json')[0]['input']['collection']['coverage']
+        self.assertEqual([r['status'] for r in coverage], ['cookie_required','ok','ok'])
+        self.assertEqual(module.get_post_list.call_args.args[1:], ('public','200'))
+        module.get_post_list.assert_called_once()
+        module.get_post_detail.assert_not_called()
+        module.get_blog_post_list.assert_called_once()
+        self.smtp.assert_not_called()
+
+    def test_one_detail_failure_keeps_later_cafe_and_blog_posts(self):
+        module = MagicMock()
+        module.CAFES = [{'id':'offline', 'num_id':'100', 'name':'offline', 'login_required':False}]
+        module.get_post_list.return_value = [{'post_id':str(n), 'title':'한국투자증권 문의',
+            'url':'https://cafe.naver.com/f-e/cafes/100/articles/'+str(n)} for n in (101,102)]
+        module.get_post_detail.side_effect = [TimeoutError('detail'), ('title', '한국투자증권 문의 본문이 수집되었습니다.')]
+        module.get_blog_post_list.return_value = [{'post_id':str(n), 'title':'한국투자증권 문의',
+            'url':'https://m.blog.naver.com/offline/'+str(n)} for n in (224000000001,224000000002)]
+        module.get_blog_detail.side_effect = [TimeoutError('detail'),
+            {'title':'한국투자증권 문의', 'date_str':'', 'body_full':'한국투자증권 문의 본문이 수집되었습니다.'}]
+        queue = MemoryQueue(*fixture())
+        with patch.object(bot, 'collector', return_value=module), \
+             patch('playwright.sync_api.sync_playwright') as browser, \
+             patch.dict(os.environ, {'GITHUB_RUN_ID':'partial-detail'}):
+            bot.collect(queue)
+        job = queue.get('jobs/negative-verification-partial-detail.json')[0]
+        self.assertEqual([p['body_status'] for p in job['input']['items']], ['missing','collected','missing','collected'])
+        self.assertEqual([r['status'] for r in job['input']['collection']['coverage']], ['partial_error','partial_error'])
+        self.assertEqual([r['selected'] for r in job['input']['collection']['coverage']], [2,2])
+        browser.return_value.__enter__.return_value.chromium.launch.assert_called_once_with(headless=True, timeout=30000)
+        self.assertEqual(module.get_post_detail.call_count, 2)
+        self.assertEqual(module.get_blog_detail.call_count, 2)
+        self.smtp.assert_not_called()
+
+    def test_optional_collection_log_failure_leaves_published_input_and_recoverable_log(self):
+        from negative_queue import QueueHTTPError
+        module = MagicMock()
+        module.CAFES = []
+        module.get_blog_post_list.return_value = []
+        queue = MemoryQueue(*fixture())
+        original = queue.put
+        def failing_log(path, value, sha=None):
+            if path.startswith('collection-logs/'):
+                raise QueueHTTPError('PUT', 409)
+            return original(path, value, sha)
+        with patch.object(bot, 'collector', return_value=module), \
+             patch('playwright.sync_api.sync_playwright'), \
+             patch.dict(os.environ, {'GITHUB_RUN_ID':'optional-log'}), \
+             patch.object(queue, 'put', side_effect=failing_log):
+            bot.collect(queue)
+        job = queue.get('jobs/negative-verification-optional-log.json')[0]
+        self.assertIn(job['job_id'], queue.get('index.json')[0]['jobs'])
+        self.assertEqual(job['input_hash'], queue_module.digest(job['input']))
+        self.assertEqual(job['collection_log']['paid_ai_calls'], 0)
+        self.smtp.assert_not_called()
+
     def test_blog_reads_full_medium_post_while_cafe_keeps_existing_budget(self):
         body = ('도입부의 투자 공부 설명입니다.\n' * 180
                 + '한국투자증권 계좌 조건과 타사 비교를 설명합니다.\n'

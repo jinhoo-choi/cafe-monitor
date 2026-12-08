@@ -273,6 +273,8 @@ def consume_checked(queue, job_id):
     if not result:
         raise RuntimeError('구독 분석 결과 없음')
     inputs, posts = common.validate(job,result,allow_production=True)
+    # Freeze only the display timestamp; fixed input/result and delivery guards stay intact.
+    job['mail_rendered_at'] = now().isoformat()
     selected, deferred = common.selected_groups(result)
     broadcast = common.broadcast_groups(result,selected)
     broadcast_ids = {g['group_id'] for g in broadcast}
@@ -305,14 +307,8 @@ def consume_checked(queue, job_id):
     stamp = now().astimezone(common.KST).isoformat()
     expected = {**retained_history(state),**{identifier:stamp for identifier in processed}}
     expected_hash = hashlib.sha256(history_bytes(expected)).hexdigest()
-    # SMTP 로그인 실패 후 pending 재소비에서도 기존 파일의 SHA를 사용한다.
-    for path, value in (('previews/'+job_id+'.json',{'html':body,'executive_html':executive_body,
-            'low_score_html':low_score_body,'paid_ai_calls':0}),
-            ('deferred/'+job_id+'.json',{'groups':deferred,'mode':'production',
-             'member_post_ids':[p for g in deferred for p in g['member_post_ids']]}),
-            ('reviews/'+job_id+'.json',{'post_ids':[p['post_id'] for p in posts.values() if p['verdict']=='needs_review'],
-             'retry_next_collection':True})):
-        queue.put(path,value,queue.get(path)[1])
+    artifacts = auxiliary_payloads(job, result, {'html':body,'executive_html':executive_body,
+        'low_score_html':low_score_body,'paid_ai_calls':0})
     server = None
     current = None
     smtp_observations = {}
@@ -337,7 +333,9 @@ def consume_checked(queue, job_id):
                        recipient_fingerprint=digest(keys),processed_ids=processed,seen_before_hash=state_hash,
                        expected_seen_after_hash=expected_hash,
                        expected_seen_after_snapshot=history_bytes(expected).decode('utf-8'),
-                       selected_groups=len(selected),deferred_groups=len(deferred))
+                       selected_groups=len(selected),deferred_groups=len(deferred),
+                       mail_rendered_at=job['mail_rendered_at'], analysis_result_hash=digest(result),
+                       auxiliary_pending={path:{'hash':digest(value)} for path,value in artifacts.items()})
         stage = 'job_reserve'
         # Chain each transition from the exact successful write, with its CAS SHA.
         # A stale main GET cannot replace accepted receipts; another writer fails CAS.
@@ -423,6 +421,92 @@ def consume_checked(queue, job_id):
     return True
 
 
+def auxiliary_payloads(job, result, preview=None):
+    """Rebuild optional artifacts from immutable input/result and the saved render time."""
+    inputs = {p['post_id']: p for p in job['input']['items']}
+    posts = {p['post_id']: p for p in result['posts']}
+    selected, deferred = common.selected_groups(result)
+    if preview is None:
+        from negative_mail import render as render_mail
+        broadcast = common.broadcast_groups(result, selected)
+        broadcast_ids = {g['group_id'] for g in broadcast}
+        low_score = [g for g in selected if g['group_id'] not in broadcast_ids]
+        preview = {'html': render_mail(job, result, inputs, posts, selected, deferred, production=True),
+                   'executive_html': render_mail(job, result, inputs, posts, broadcast, deferred,
+                        production=True, executive=True) if broadcast else None,
+                   'low_score_html': render_mail(job, result, inputs, posts, low_score, deferred,
+                        production=True) if broadcast and low_score else None,
+                   'paid_ai_calls': 0}
+    job_id = job['job_id']
+    payloads = {
+        'previews/'+job_id+'.json': preview,
+        'deferred/'+job_id+'.json': {'groups': deferred, 'mode': 'production',
+            'member_post_ids': [p for g in deferred for p in g['member_post_ids']]},
+        'reviews/'+job_id+'.json': {'post_ids': [p['post_id'] for p in posts.values()
+            if p['verdict'] == 'needs_review'], 'retry_next_collection': True}}
+    if 'collection_log' in job:
+        payloads['collection-logs/'+job_id+'.json'] = job['collection_log']
+    return payloads
+
+
+def repair_auxiliary(queue, job_id, previous=None):
+    """Best effort, no SMTP/history/status changes; retry only durable pending artifacts."""
+    try:
+        job, sha = previous if previous is not None else queue.get('jobs/'+job_id+'.json')
+        if (not job or job.get('mode') != 'production' or not job.get('auxiliary_pending')
+                or job.get('status') not in {'delivery_complete', 'completed'}
+                or not job.get('receipts') or any(v != 'accepted' for v in job['receipts'].values())):
+            return
+        result, _ = queue.get('results/'+job_id+'.json')
+        if (digest(job['input']) != job['input_hash']
+                or digest(result) != job.get('analysis_result_hash')):
+            raise ValueError('부수 기록 재구성 해시 불일치')
+        payloads = auxiliary_payloads(job, result)
+        done = []
+        for path, spec in job['auxiliary_pending'].items():
+            try:
+                if path not in payloads or digest(payloads[path]) != spec['hash']:
+                    raise ValueError('부수 기록 경로·내용 불일치')
+                existing, _ = queue.get(path)
+                if existing is not None:
+                    if existing != payloads[path]:
+                        raise ValueError('기존 부수 기록 불변 — 덮어쓰기 금지')
+                else:
+                    queue.put(path, payloads[path])
+                done.append(path)
+            except Exception as error:
+                print(json.dumps({'job_id': job_id, 'auxiliary_pending': path,
+                                  'error': failure_detail(error), 'smtp_retry': False}))
+        if done:
+            def repaired(row):
+                for path in done:
+                    row['auxiliary_pending'].pop(path, None)
+            change(queue, job_id, repaired, previous=(job, sha))
+    except Exception as error:
+        # Reservation already preserves the pending paths/hashes even if this CAS fails.
+        print(json.dumps({'job_id': job_id, 'stage': 'auxiliary_repair',
+                          'error': failure_detail(error), 'smtp_retry': False}))
+
+
+def repair_pending(queue, job_id=None):
+    """Called only by a separate, time-bounded optional step after collection/ACK."""
+    settings(queue, live=True)
+    if job_id is None:
+        index, _ = queue.get('index.json')
+        if not index or index.get('bot_id') != BOT_ID or not isinstance(index.get('jobs'), list):
+            raise ValueError('부수 기록 인덱스 오류')
+        identifiers = index['jobs']
+    else:
+        identifiers = [job_id]
+    for identifier in identifiers:
+        if not isinstance(identifier, str) or not JOB_ID.fullmatch(identifier):
+            raise ValueError('부수 기록 회차 ID 오류')
+        job, sha = queue.get('jobs/'+identifier+'.json')
+        # No retroactive rewrite of pre-change rounds, active jobs or accepted locks.
+        if job and job.get('status') == 'completed' and job.get('auxiliary_pending'):
+            repair_auxiliary(queue, identifier, previous=(job, sha))
+
+
 def ack(queue, job_id):
     try:
         return ack_checked(queue, job_id)
@@ -500,7 +584,12 @@ def main():
     if operation == 'notify-error':
         notify_error()
         return
-    if operation == 'collect':
+    if operation == 'repair-aux':
+        if settings()['engine'] == 'paused':
+            print('구독 일시정지; 부수 기록 쓰기0/SMTP0/API0')
+            return
+        repair_pending(Queue(), sys.argv[2] if len(sys.argv)>2 else None)
+    elif operation == 'collect':
         if settings()['engine'] == 'paused':
             print('구독 일시정지; 쓰기0/발송0/API0')
             return
