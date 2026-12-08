@@ -74,12 +74,23 @@ jobs:
               print('egress_country=unverified')
           PY
       - name: 저장된 쿠키의 회원 본문 확인 — 로그인0·갱신0·메일0·큐쓰기0
+        id: subscription_cookie_check
+        continue-on-error: true
+        timeout-minutes: 3
         if: steps.engine.outputs.value == 'subscription' && (inputs.dry_run == true || steps.collection_schedule.outputs.allowed == 'true')
         env:
           NEGATIVE_QUEUE_TOKEN: ${{ secrets.NEGATIVE_QUEUE_TOKEN }}
           NAVER_COOKIE_PROBES_JSON: ${{ secrets.NAVER_COOKIE_PROBES_JSON }}
           COOKIE_AUTO_RENEW_ENABLED: 'true'
         run: python refresh_cookies.py --mode check
+      - name: 인증 미확인 시 공개 수집만 계속 — Secret·권한 변경0
+        if: steps.subscription_cookie_check.outcome == 'failure'
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          Path('naver_cookies.json').unlink(missing_ok=True)
+          print('회원본문 인증 미확인: 회원 카페는 보류하고 공개 카페·블로그만 수집합니다.')
+          PY
       - name: 구독 회차 수집 — API0·운영 발송0·이력 쓰기0
         if: steps.engine.outputs.value == 'subscription' && (inputs.dry_run == true || steps.collection_schedule.outputs.allowed == 'true')
         env:
@@ -87,6 +98,14 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
           CLAUDE_API_KEY: ''
         run: python negative_subscription.py collect
+      - name: 입력 게시 후 이전 완료 회차 부수 기록 보완 — SMTP0
+        if: steps.engine.outputs.value == 'subscription' && inputs.dry_run != true && steps.collection_schedule.outputs.allowed == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          NEGATIVE_QUEUE_TOKEN: ${{ secrets.NEGATIVE_QUEUE_TOKEN }}
+          CLAUDE_API_KEY: ''
+        run: python negative_subscription.py repair-aux
       - name: 명시적 API 모드 운영
         if: steps.engine.outputs.value == 'api'
         env:

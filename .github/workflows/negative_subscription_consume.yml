@@ -51,6 +51,14 @@ jobs:
         run: |
           export NEGATIVE_ACK_COMMIT=$(git rev-parse HEAD)
           python negative_subscription.py ack "$NEGATIVE_JOB_ID"
+      - name: 완료 후 부수 기록 보완 — 실패해도 재발송0
+        if: steps.consume.outputs.ack_needed == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          NEGATIVE_QUEUE_TOKEN: ${{ secrets.NEGATIVE_QUEUE_TOKEN }}
+          NEGATIVE_JOB_ID: ${{ steps.consume.outputs.job_id }}
+        run: python negative_subscription.py repair-aux "$NEGATIVE_JOB_ID"
       - name: 오류 본인 알림 — 접수 메일 재발송 없음
         if: failure()
         env:

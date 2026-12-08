@@ -201,7 +201,7 @@ def collect(queue, fixture_id=None, production=False):
     from playwright.sync_api import sync_playwright
     inputs, coverage, historical, log_capture = [], [], [], StringIO()
     with redirect_stdout(log_capture), sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
+        browser = playwright.chromium.launch(headless=True, timeout=30000)
         cookie_path = Path('naver_cookies.json')
         try:
             cookie_state = json.loads(cookie_path.read_text())
@@ -222,6 +222,7 @@ def collect(queue, fixture_id=None, production=False):
                 pass
         context = browser.new_context(storage_state=str(cookie_path)) if cookie_loaded else browser.new_context()
         page = context.new_page()
+        page.set_default_timeout(20000)
         for cafe in module.CAFES:
             record = {'source': cafe['id'], 'name': cafe['name'], 'status': 'ok', 'listed': 0, 'unseen': 0, 'selected': 0}
             if cafe.get('login_required', True):
@@ -240,7 +241,16 @@ def collect(queue, fixture_id=None, production=False):
                         continue
                     record['unseen'] += 1
                     details = {}
-                    _, full_body = module.get_post_detail(page, post['url'], cafe['id'], details=details)
+                    try:
+                        _, full_body = module.get_post_detail(page, post['url'], cafe['id'], details=details)
+                    except Exception as error:
+                        record['status'] = 'partial_error'
+                        record.setdefault('failed_posts', []).append({'post_id': identifier,
+                            'error_type': type(error).__name__})
+                        entry = item(identifier, post['title'], '', post['url'], 'cafe', 'live', post.get('date_str', ''))
+                        inputs.append(entry)
+                        record['selected'] += 1
+                        continue
                     date_raw = details.get('date_str', post.get('date_str', ''))
                     dated = published(date_raw)
                     cutoff = now()-timedelta(hours=24)
@@ -269,7 +279,16 @@ def collect(queue, fixture_id=None, production=False):
                 if identifier in seen:
                     continue
                 record['unseen'] += 1
-                detail = module.get_blog_detail(page, post['url'])
+                try:
+                    detail = module.get_blog_detail(page, post['url'])
+                except Exception as error:
+                    record['status'] = 'partial_error'
+                    record.setdefault('failed_posts', []).append({'post_id': identifier,
+                        'error_type': type(error).__name__})
+                    inputs.append(item(identifier, post.get('title') or '제목 미수집', '',
+                        post['url'], 'blog', 'live', post.get('date_str', '')))
+                    record['selected'] += 1
+                    continue
                 known_date = published(detail['date_str'])
                 if known_date:
                     dated = datetime.fromisoformat(known_date)
@@ -347,6 +366,8 @@ def collect(queue, fixture_id=None, production=False):
                                     'cookie_auth_verified': cookie_auth_verified}},
            'receipts': {}, 'paid_ai_calls': 0}
     job['input_hash'] = digest(job['input'])
+    # Keep a bounded private copy so a nonessential log write can be repaired later.
+    job['collection_log'] = {'log': mask(log_capture.getvalue())[-10000:], 'paid_ai_calls': 0}
     queue.put('jobs/'+job_id+'.json', job)
     index, sha = queue.get('index.json')
     index = index or {'bot_id': BOT_ID, 'jobs': []}
@@ -354,7 +375,12 @@ def collect(queue, fixture_id=None, production=False):
         raise ValueError('다른 봇 큐 인덱스')
     index['jobs'] = (index['jobs']+[job_id])[-60:]
     queue.put('index.json', index, sha)
-    queue.put('collection-logs/'+job_id+'.json', {'log': mask(log_capture.getvalue())[-10000:], 'paid_ai_calls': 0})
+    try:
+        queue.put('collection-logs/'+job_id+'.json', job['collection_log'])
+    except Exception as error:
+        print(json.dumps({'job_id': job_id, 'stage': 'collection_log_pending',
+                          'error_type': type(error).__name__, 'input_published': True,
+                          'paid_ai_calls': 0, 'smtp_calls': 0}))
     print(json.dumps({'job_id': job_id, 'items': len(by_id), 'sources': len(coverage),
                       'historical_sources': len(historical), 'paid_ai_calls': 0, 'smtp_calls': 0}))
 

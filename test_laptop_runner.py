@@ -62,13 +62,17 @@ class CloudCollectionSplit(unittest.TestCase):
         self.assertEqual(env,{'NAVER_COOKIE_STATE','NEGATIVE_QUEUE_TOKEN','NAVER_COOKIE_PROBES_JSON','COOKIE_AUTO_RENEW_ENABLED'})
         self.assertTrue(all('if' not in s or s['if']=='always()' for s in job['steps']))
 
-    def test_cloud_preflight_is_readonly_and_fail_closed(self):
+    def test_cloud_preflight_is_readonly_and_isolates_unverified_auth(self):
         value=yaml.load((ROOT/'.github/workflows/monitor.yml').read_text(),Loader=yaml.BaseLoader)
         steps=value['jobs']['monitor']['steps']
         check=next(s for s in steps if s.get('run')=='python refresh_cookies.py --mode check')
         self.assertEqual(set(check['env']),{'NEGATIVE_QUEUE_TOKEN','NAVER_COOKIE_PROBES_JSON','COOKIE_AUTO_RENEW_ENABLED'})
         self.assertEqual(check['env']['COOKIE_AUTO_RENEW_ENABLED'],'true')
-        self.assertNotIn('continue-on-error',check)
+        self.assertEqual(check['continue-on-error'],'true')
+        fallback=next(s for s in steps if s.get('if') == "steps.subscription_cookie_check.outcome == 'failure'")
+        self.assertIn("Path('naver_cookies.json').unlink",fallback['run'])
+        self.assertLess(steps.index(check),steps.index(fallback))
+        self.assertLess(steps.index(fallback),next(i for i,s in enumerate(steps) if s.get('run')=='python negative_subscription.py collect'))
         self.assertFalse(any('refresh_cookies.py --mode auto' in s.get('run','') for s in steps))
         self.assertLess(steps.index(check),next(i for i,s in enumerate(steps) if s.get('run')=='python negative_subscription.py collect'))
         self.assertNotIn('needs',value['jobs']['monitor'])
