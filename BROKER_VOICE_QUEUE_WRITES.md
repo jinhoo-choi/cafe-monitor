@@ -38,7 +38,8 @@ file SHA. No production write or live collection was used for reproduction.
   parent, preserving the other writer's files. An index CAS loss stops publication.
 - No visible batch-only partial publication is possible with this transaction.
   Git objects staged before a rejected ref update can remain unreachable; they
-  are not published batch paths. The existing index readback remains required.
+  are not published batch paths. Index readback is required at the exact published
+  commit, rather than a floating branch name (see the 2026-12-10 incident below).
 - POST/PATCH uncertainty, permissions, and validation errors are not blindly
   replayed. A ref 422 is retried only when a readback proves main advanced.
   GET's existing three-attempt transient-read policy is unchanged.
@@ -102,3 +103,41 @@ collector rerun, mail submission, historical repair or paid model/API calls are
 part of verification. Git Data publication with the production token and future
 collection duration remain unverified until the owner merges and observes a
 natural run.
+
+## 2026-12-10: publication succeeded, floating readback failed
+
+Run [48512646460](https://github.com/jinhoo-choi/cafe-monitor/actions/runs/48512646460)
+started at 09:15:21 UTC on `98b8484db36429e524bffbd6c1e9ece1def187c3`.
+Collection succeeded. Its publisher started at 10:09:07 UTC and raised
+`private index readback mismatch` at 10:11:00 UTC, after the non-forced ref update
+had returned successfully. Read-only inspection found the private snapshot commit
+at 10:10:58 UTC; the index pinned to that commit exactly matches the staged
+payload, as did latest.json at inspection. This was a post-publication validation
+failure, not evidence that publication never happened. The failing HTTP response
+was not logged, so the specific cache/replication layer cannot be established.
+The adjacent 09:30:26 UTC run was observed in its collect job, not publishing;
+its existence alone does not prove an index write race caused this incident.
+
+The former check compared the payload against `Contents?ref=main`. That URL can
+serve an older revision, and a legitimate later broker publication can also make
+the comparison fail. Offline fixtures reproduce both failures on unchanged main.
+The fix resolves default broker-index reads to a commit and makes the shared
+`put_broker_snapshot()` verify the exact commit acknowledged by the ref update.
+Both staged publication and the collector's direct path use that check. A later
+index is not rolled back, merged or overwritten just to make readback match.
+
+Readback is outside the mutation retry handler. A committed-value mismatch,
+unexpected ref response, or post-publication read error remains a failure and
+cannot replay the ref update. Existing protections still reject an index CAS
+change before publication, including two collectors staged from the same index;
+only an unrelated head advance may rebuild the tree within the existing bound.
+No merge rule for potentially conflicting records, state or source cursors is
+introduced. Ordinary job/receipt reads and their CAS/SMTP guards are unchanged.
+
+Verification adds stale-main and successor-index reproductions, pinned broker
+reads, direct/staged collector integration, committed-read mismatch/HTTP/network
+failures without write replay, unexpected ref responses and two staged collectors
+losing index CAS. Existing queue, broker, subscription, cookie, schedule and
+laptop-runner suites, compilation, schema and YAML checks pass offline.
+No live collector/publisher rerun, private snapshot repair or mail submission is
+used. Production behavior remains unverified until merge and a natural run.
