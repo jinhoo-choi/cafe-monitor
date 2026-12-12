@@ -116,6 +116,11 @@ class Queue:
             raise ValueError('큐 경로 오류')
         if ref != 'main' and not re.fullmatch(r'[0-9a-f]{40}', ref):
             raise ValueError('큐 읽기 ref 오류')
+        # Contents/main can lag a Git Data ref update. Resolve the broker index
+        # once, then read an immutable revision (also for the collector's CAS).
+        # Ordinary job/receipt reads keep their existing contract.
+        if path == BROKER_INDEX and ref == 'main':
+            ref = self.request('/git/ref/heads/main')['object']['sha']
         obj = self.request('/contents/' + PREFIX + '/' + urllib.parse.quote(path, safe='/') + '?ref=' + ref)
         if obj is None:
             return None, None
@@ -160,8 +165,9 @@ class Queue:
         """Atomically publish immutable batches and their SHA-guarded broker index.
 
         A ref fast-forward rejection rebuilds the tree on the new head only while
-        latest.json still has the caller's original blob SHA. No force push, index
-        merge, or retry after an ambiguous network write is permitted.
+        latest.json still has the caller's original blob SHA. Verify the index at
+        the published commit, not a possibly stale or subsequently advanced main.
+        No force push, index merge, or retry after an ambiguous write is permitted.
         """
         validate_broker_snapshot(batches, index)
         for attempt in range(CONFLICT_ATTEMPTS):
@@ -186,7 +192,7 @@ class Queue:
                 'message': 'chore: broker evidence snapshot [skip ci]',
                 'tree': staged['sha'], 'parents': [head]})
             try:
-                return self.request('/git/refs/heads/main', 'PATCH', {
+                published = self.request('/git/refs/heads/main', 'PATCH', {
                     'sha': commit['sha'], 'force': False})
             except QueueHTTPError as error:
                 # 422 means non-fast-forward only when main actually moved.
@@ -196,6 +202,14 @@ class Queue:
                 if self.request('/git/ref/heads/main')['object']['sha'] == head:
                     raise
                 conflict_backoff(attempt)
+                continue
+            # Keep post-publication checks outside the write retry handler:
+            # a read failure must never replay a successful ref update.
+            if published.get('object', {}).get('sha') != commit['sha']:
+                raise RuntimeError('broker publication ref response mismatch at commit ' + commit['sha'])
+            if self.get(BROKER_INDEX, ref=commit['sha'])[0] != index:
+                raise RuntimeError('private index readback mismatch at commit ' + commit['sha'])
+            return published
 
     def stage_broker_snapshot(self, batches, index, sha=None):
         """Keep payload private and off main; workflow outputs carry only its SHA."""
@@ -223,9 +237,7 @@ class Queue:
         if (set(payload) != {'kind', 'batches', 'index', 'expected_index_sha'}
                 or payload['kind'] != 'broker_snapshot_v1'):
             raise ValueError('private broker staging payload invalid')
-        self.put_broker_snapshot(payload['batches'], payload['index'], payload['expected_index_sha'])
-        if self.get(BROKER_INDEX)[0] != payload['index']:
-            raise RuntimeError('private index readback mismatch')
+        return self.put_broker_snapshot(payload['batches'], payload['index'], payload['expected_index_sha'])
 
 
 def connection(queue):
