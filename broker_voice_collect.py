@@ -245,9 +245,8 @@ def main(*, stage_only=False):
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
             output.write('snapshot_blob=' + blob + '\n')
     else:
+        # Queue verifies the exact published commit for both entry points.
         queue.put_broker_snapshot(batches, index, sha)
-        if queue.get(path)[0] != index:
-            raise RuntimeError("private index readback mismatch")
     print("staged channels" if stage_only else "verified channels",len(stats),
           "new revisions",len(revisions),"cafes searched",len(boards),"model calls 0")
     if all(not s["read"] and not s["cached"] and (s["failed"] or s["unverifiedSearch"]) for s in stats.values()):

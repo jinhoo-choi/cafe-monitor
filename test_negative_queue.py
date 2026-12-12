@@ -311,7 +311,114 @@ class AtomicBrokerSnapshotTests(unittest.TestCase):
             q.publish_broker_snapshot_blob(sha)
         self.assertFalse(any(m == 'PATCH' for m, p, d in server.calls))
 
+    def test_staged_publish_does_not_use_stale_symbolic_main_readback(self):
+        server = GitRepository()
+        q = Queue.__new__(Queue)
+        original = server.request
+        old_head = server.head
+        def request(suffix, method='GET', data=None):
+            if method == 'GET' and suffix.startswith('/contents/') and suffix.endswith('?ref=main'):
+                # Contents/main may still serve the pre-publication snapshot.
+                return original(suffix.replace('?ref=main', '?ref=' + old_head), method, data)
+            return original(suffix, method, data)
+        q.request = request
+        index = {'pages': [], 'statePages': [], 'checkedAt': 'new scan'}
+        sha = q.stage_broker_snapshot({}, index, 'initial-index')
+        q.publish_broker_snapshot_blob(sha)
+        self.assertEqual(server.snapshots[server.head][BROKER_INDEX][0], index)
+        self.assertEqual(sum(m == 'PATCH' for m, p, d in server.calls), 1)
+
+    def test_default_broker_index_read_pins_head_but_other_paths_do_not(self):
+        server = GitRepository()
+        q = Queue.__new__(Queue)
+        q.request = server.request
+        self.assertEqual(q.get(BROKER_INDEX)[1], 'initial-index')
+        self.assertEqual([p for m, p, d in server.calls], [
+            '/git/ref/heads/main', '/contents/' + PREFIX + '/' + BROKER_INDEX + '?ref=' + server.head])
+        server.calls.clear()
+        self.assertEqual(q.get('jobs/unknown.json'), (None, None))
+        self.assertEqual([p for m, p, d in server.calls], ['/contents/' + PREFIX + '/jobs/unknown.json?ref=main'])
+
+    def test_committed_readback_mismatch_or_failure_never_replays_write(self):
+        for failure in ('mismatch', 'HTTP', 'network'):
+            with self.subTest(failure=failure):
+                server = GitRepository()
+                q = Queue.__new__(Queue)
+                original = server.request
+                def request(suffix, method='GET', data=None):
+                    if method == 'GET' and suffix.startswith('/contents/') and server.head in server.parents:
+                        if failure == 'HTTP':
+                            raise QueueHTTPError('GET', 409)
+                        if failure == 'network':
+                            raise RuntimeError('read network outcome unknown')
+                        import base64
+                        return {'type': 'file', 'sha': 'corrupt',
+                                'content': base64.b64encode(b'{"corrupt":true}').decode()}
+                    return original(suffix, method, data)
+                q.request = request
+                with self.assertRaises(RuntimeError):
+                    q.put_broker_snapshot({}, {'pages': [], 'statePages': []}, 'initial-index')
+                self.assertEqual(sum(m == 'PATCH' for m, p, d in server.calls), 1)
+                self.sleep.assert_not_called()
+
+    def test_unexpected_ref_response_cannot_report_publication_verified(self):
+        server = GitRepository()
+        q = Queue.__new__(Queue)
+        original = server.request
+        def request(suffix, method='GET', data=None):
+            result = original(suffix, method, data)
+            return {'object': {'sha': '0'*40}} if method == 'PATCH' else result
+        q.request = request
+        with self.assertRaisesRegex(RuntimeError, 'ref response mismatch at commit'):
+            q.put_broker_snapshot({}, {'pages': [], 'statePages': []}, 'initial-index')
+        self.assertEqual(sum(m == 'PATCH' for m, p, d in server.calls), 1)
+
+    def test_two_staged_collectors_never_merge_or_overwrite_changed_index(self):
+        server = GitRepository()
+        q = Queue.__new__(Queue)
+        q.request = server.request
+        first = {'pages': [], 'statePages': [], 'checkedAt': 'first'}
+        second = {'pages': [], 'statePages': [], 'checkedAt': 'second'}
+        one = q.stage_broker_snapshot({}, first, 'initial-index')
+        two = q.stage_broker_snapshot({}, second, 'initial-index')
+        q.publish_broker_snapshot_blob(one)
+        head = server.head
+        with self.assertRaisesRegex(RuntimeError, 'index CAS changed'):
+            q.publish_broker_snapshot_blob(two)
+        self.assertEqual(server.head, head)
+        self.assertEqual(server.snapshots[head][BROKER_INDEX][0], first)
+        self.assertEqual(sum(m == 'PATCH' for m, p, d in server.calls), 1)
+
+    def test_successor_broker_publish_does_not_invalidate_our_commit_readback(self):
+        server = GitRepository()
+        q = Queue.__new__(Queue)
+        original = server.request
+        published = []
+        def request(suffix, method='GET', data=None):
+            result = original(suffix, method, data)
+            if method == 'PATCH':
+                published.append(server.head)
+                successor = server.oid()
+                files = copy.deepcopy(server.snapshots[server.head])
+                files[BROKER_INDEX] = ({'pages': [], 'statePages': [], 'checkedAt': 'next scan'}, 'successor-index')
+                server.snapshots[successor] = files
+                server.head = successor
+            return result
+        q.request = request
+        index = {'pages': [], 'statePages': [], 'checkedAt': 'our scan'}
+        sha = q.stage_broker_snapshot({}, index, 'initial-index')
+        q.publish_broker_snapshot_blob(sha)
+        self.assertEqual(server.snapshots[published[0]][BROKER_INDEX][0], index)
+        self.assertEqual(server.snapshots[server.head][BROKER_INDEX][1], 'successor-index')
+        self.assertEqual(sum(m == 'PATCH' for m, p, d in server.calls), 1)
+
     def test_collector_main_stages_only_sha_then_publishes_one_complete_snapshot(self):
+        self.collector_main(stage_only=True)
+
+    def test_direct_collector_main_uses_commit_readback_with_stale_main(self):
+        self.collector_main(stage_only=False)
+
+    def collector_main(self, *, stage_only):
         import broker_voice_collect as collector
         import contextlib
         import io
@@ -321,7 +428,13 @@ class AtomicBrokerSnapshotTests(unittest.TestCase):
         from types import SimpleNamespace
         server = GitRepository()
         q = Queue.__new__(Queue)
-        q.request = server.request
+        original = server.request
+        old_head = server.head
+        def request(suffix, method='GET', data=None):
+            if method == 'GET' and suffix.startswith('/contents/') and suffix.endswith('?ref=main'):
+                return original(suffix.replace('?ref=main', '?ref=' + old_head), method, data)
+            return original(suffix, method, data)
+        q.request = request
         q.preflight = MagicMock()
         boards = [{'id': 'one', 'num_id': '1'}, {'id': 'two', 'num_id': '2'}]
         bot = SimpleNamespace(KST=timezone.utc, CAFES=boards)
@@ -343,11 +456,14 @@ class AtomicBrokerSnapshotTests(unittest.TestCase):
                  patch.object(collector, 'candidates', side_effect=collect), \
                  patch('playwright.sync_api.sync_playwright', return_value=contextlib.nullcontext(driver)), \
                  contextlib.redirect_stdout(io.StringIO()):
-                collector.main(stage_only=True)
-            metadata = output.read_text()
-            self.assertRegex(metadata, r'^snapshot_blob=[0-9a-f]{40}\n$')
-            self.assertFalse(any(m == 'PATCH' for m, p, d in server.calls))
-            q.publish_broker_snapshot_blob(metadata.strip().split('=')[1])
+                collector.main(stage_only=stage_only)
+            if stage_only:
+                metadata = output.read_text()
+                self.assertRegex(metadata, r'^snapshot_blob=[0-9a-f]{40}\n$')
+                self.assertFalse(any(m == 'PATCH' for m, p, d in server.calls))
+                q.publish_broker_snapshot_blob(metadata.strip().split('=')[1])
+            else:
+                self.assertFalse(output.exists())
         files = server.snapshots[server.head]
         index = files[BROKER_INDEX][0]
         self.assertEqual(set(index['sourceSuccess']), {'blog', 'one', 'two'})
