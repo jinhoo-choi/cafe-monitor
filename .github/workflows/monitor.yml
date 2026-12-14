@@ -47,7 +47,7 @@ jobs:
         if: steps.engine.outputs.value != 'paused' && runner.environment != 'self-hosted' && (steps.engine.outputs.value != 'subscription' || inputs.dry_run == true || steps.collection_schedule.outputs.allowed == 'true')
         run: |
           pip install requests playwright jsonschema pynacl
-          playwright install --with-deps chromium
+          bash .github/scripts/install-chromium.sh
       - name: 네이버 쿠키 복원
         if: steps.engine.outputs.value != 'paused' && (steps.engine.outputs.value != 'subscription' || inputs.dry_run == true || steps.collection_schedule.outputs.allowed == 'true')
         env:

@@ -46,6 +46,73 @@ class LaptopGuard(unittest.TestCase):
 
 
 
+class HostedChromiumInstall(unittest.TestCase):
+    def test_workflows_use_shared_installer(self):
+        for name, count in [('broker-voice', 1), ('monitor', 1),
+                            ('negative_verification', 1), ('refresh_cookies', 2)]:
+            workflow = (ROOT / f'.github/workflows/{name}.yml').read_text()
+            self.assertEqual(workflow.count('bash .github/scripts/install-chromium.sh'), count, name)
+            self.assertNotIn('playwright install --with-deps', workflow)
+
+    @unittest.skipUnless(os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted'
+                         and os.getenv('GITHUB_EVENT_NAME') == 'pull_request'
+                         and os.getenv('RUNNER_OS') == 'Linux', 'hosted Linux PR check')
+    def test_runner_has_usable_ubuntu_sources(self):
+        # Verify the hosted image layout without sudo, downloads or package changes.
+        ubuntu = Path('/etc/apt/sources.list.d/ubuntu.sources')
+        self.assertTrue(ubuntu.is_file(), 'Review the hosted Ubuntu APT source layout')
+        with tempfile.TemporaryDirectory() as temp:
+            uris = subprocess.check_output([
+                'apt-get', '--print-uris', '-o', f'Dir::State::lists={temp}',
+                '-o', f'Dir::Etc::sourcelist={ubuntu}', '-o', 'Dir::Etc::sourceparts=-',
+                'update'], text=True, timeout=30)
+            self.assertIn('InRelease', uris)
+            self.assertNotIn('packages.microsoft.com', uris)
+
+    def test_apt_scope_and_cleanup(self):
+        script = (ROOT / '.github/scripts/install-chromium.sh').read_text()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            parts = root / 'apt.conf.d'
+            parts.mkdir()
+            sources = root / 'sources.list.d'
+            sources.mkdir()
+            ubuntu = sources / 'ubuntu.sources'
+            vendor = sources / 'microsoft.list'
+            vendor.write_text('deb https://packages.microsoft.com/ubuntu/26.04/prod resolute main\n')
+            # Exercise the real shell and temporary file lifecycle, without sudo or downloads.
+            installer = root / 'install.sh'
+            installer.write_text(script.replace('/etc/apt/', temp + '/'))
+            (root / 'sudo').write_text('#!/bin/sh\nexec "$@"\n')
+            (root / 'playwright').write_text(
+                '#!/bin/sh\nset -eu\necho "$*"\n'
+                'for f in apt.conf.d/*; do if [ -f "$f" ]; then cat "$f"; fi; done\n'
+                'exit "$STATUS"\n')
+            for command in ('sudo', 'playwright'):
+                (root / command).chmod(0o700)
+            cases = [('github-hosted', True, 0), ('github-hosted', True, 17),
+                     ('self-hosted', True, 0), ('github-hosted', False, 0)]
+            for runner, present, status in cases:
+                with self.subTest(runner=runner, status=status, present=present):
+                    if present:
+                        ubuntu.write_text('Types: deb\nURIs: https://archive.ubuntu.com/ubuntu/\n')
+                    else:
+                        ubuntu.unlink(missing_ok=True)
+                    before = {p.name: p.read_bytes() for p in sources.iterdir()}
+                    env = dict(PATH=temp + ':/usr/bin:/bin', RUNNER_ENVIRONMENT=runner, STATUS=str(status))
+                    proc = subprocess.run(['bash', str(installer)], cwd=temp, env=env,
+                                          capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, status, proc.stderr)
+                    self.assertIn('install --with-deps chromium', proc.stdout)
+                    if runner == 'github-hosted' and present:
+                        self.assertIn(f'Dir::Etc::sourcelist "{ubuntu}";', proc.stdout)
+                        self.assertIn('Dir::Etc::sourceparts "-";', proc.stdout)
+                    else:
+                        self.assertNotIn('Dir::Etc', proc.stdout)
+                    self.assertEqual(list(parts.iterdir()), [])
+                    self.assertEqual(before, {p.name: p.read_bytes() for p in sources.iterdir()})
+
+
 class CloudCollectionSplit(unittest.TestCase):
     def test_followup_cloud_check_is_readonly_even_if_laptop_fails(self):
         value=yaml.load((ROOT/'.github/workflows/refresh_cookies.yml').read_text(),Loader=yaml.BaseLoader)

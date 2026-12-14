@@ -60,7 +60,7 @@ jobs:
         if: steps.request.outputs.mode != 'check_access' && runner.environment != 'self-hosted'
         run: |
           pip install playwright requests pynacl
-          playwright install --with-deps chromium
+          bash .github/scripts/install-chromium.sh
       - name: 기존 쿠키 복원
         if: steps.request.outputs.mode != 'check_access'
         env:
@@ -110,7 +110,7 @@ jobs:
       - name: 읽기 전용 검증 패키지
         run: |
           pip install playwright requests
-          playwright install --with-deps chromium
+          bash .github/scripts/install-chromium.sh
       - name: 기존 Secret 복원
         env:
           NAVER_COOKIE_STATE: ${{ secrets.NAVER_COOKIES_JSON }}
