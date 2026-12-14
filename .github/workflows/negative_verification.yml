@@ -33,7 +33,7 @@ jobs:
           PY
       - name: 수집용 브라우저 설치
         if: steps.request.outputs.collect == 'true'
-        run: playwright install --with-deps chromium
+        run: bash .github/scripts/install-chromium.sh
       - name: 기존 로그인 쿠키 복원
         if: steps.request.outputs.collect == 'true'
         env:
