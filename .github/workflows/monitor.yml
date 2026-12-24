@@ -47,6 +47,7 @@ jobs:
         if: steps.engine.outputs.value != 'paused' && runner.environment != 'self-hosted' && (steps.engine.outputs.value != 'subscription' || inputs.dry_run == true || steps.collection_schedule.outputs.allowed == 'true')
         run: |
           pip install requests playwright jsonschema pynacl
+          pip install --retries 1 --timeout 12 google-play-scraper==1.2.7 || echo "::warning::Google Play 수집기 설치 실패"
           bash .github/scripts/install-chromium.sh
       - name: 네이버 쿠키 복원
         if: steps.engine.outputs.value != 'paused' && (steps.engine.outputs.value != 'subscription' || inputs.dry_run == true || steps.collection_schedule.outputs.allowed == 'true')

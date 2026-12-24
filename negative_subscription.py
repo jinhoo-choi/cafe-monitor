@@ -22,6 +22,7 @@ import uuid
 
 from negative_queue import BOT_ID, JOB_ID, POLICY, PREFIX, REPOSITORY, Queue, digest, now
 import negative_verification as common
+import negative_app_reviews as apps
 
 CONFIG_PATH = 'negative_subscription_config.json'
 LOCKED = {'sending', 'uncertain', 'delivery_complete'}
@@ -58,6 +59,7 @@ def change(queue, job_id, edit, previous=None):
 
 
 def outstanding(queue):
+    completed_reviews = {}
     index, _ = queue.get('index.json')
     if index is None:
         return
@@ -69,6 +71,10 @@ def outstanding(queue):
         job, sha = queue.get('jobs/'+job_id+'.json')
         if not job:
             raise RuntimeError('큐 회차 파일 누락')
+        if (job.get('mode') == 'production' and job.get('status') == 'completed'
+                and job.get('history_ack') is True and job.get('app_signals')):
+            processed = set(job['processed_ids'])
+            completed_reviews.update({k: v for k, v in job['app_signals'].items() if k in processed})
         if job.get('mode') != 'production' or job.get('status') in TERMINAL:
             continue
         if (job.get('status') == 'pending' and job.get('receipts') == {}
@@ -103,6 +109,7 @@ def outstanding(queue):
         error.blocking_job = {'job_id': job_id, 'status': job.get('status'),
                               'blob_sha': sha, 'expires_at': job.get('expires_at')}
         raise error
+    return completed_reviews
 
 
 def collect(queue):
@@ -132,9 +139,9 @@ def collect_checked(queue, checkpoint):
     checkpoint('live_settings')
     settings(queue,live=True)
     checkpoint('outstanding')
-    outstanding(queue)
+    completed = outstanding(queue)
     checkpoint('source_collection')
-    common.collect(queue,production=True)
+    common.collect(queue, production=True, completed_reviews=completed)
 
 
 def recipients(negative_count):
@@ -276,10 +283,13 @@ def consume_checked(queue, job_id):
     # Freeze only the display timestamp; fixed input/result and delivery guards stay intact.
     job['mail_rendered_at'] = now().isoformat()
     selected, deferred = common.selected_groups(result)
-    broadcast = common.broadcast_groups(result,selected)
+    broadcast = common.broadcast_groups(result, selected, job)
+    trends = apps.Trends(job, result)
     broadcast_ids = {g['group_id'] for g in broadcast}
     low_score = [g for g in selected if g['group_id'] not in broadcast_ids]
     low_score_label = '우선 확인' if any(posts[m]['urgency']=='high' for g in low_score for m in g['member_post_ids']) else '경미한 불편'
+    if low_score_label != '우선 확인' and any(m in trends.rows for g in low_score for m in g['member_post_ids']):
+        low_score_label = '앱 리뷰 참고'
     sender, targets = recipients(len(broadcast))
     configured_targets = set(targets)
     report_to = [a for a in targets if a.casefold() == 'kwakjin@koreainvestment.com'] if broadcast else []
@@ -329,6 +339,7 @@ def consume_checked(queue, job_id):
             raise RuntimeError('발송 직전 운영 이력 변경')
         keys = [hashlib.sha256(a.encode()).hexdigest() for a in targets]
         def reserved(row):
+            row['app_signals'] = apps.signals(inputs, posts, processed)
             row.update(status='sending',sending_at=now().isoformat(),receipts={key:'planned' for key in keys},
                        recipient_fingerprint=digest(keys),processed_ids=processed,seen_before_hash=state_hash,
                        expected_seen_after_hash=expected_hash,
@@ -350,15 +361,23 @@ def consume_checked(queue, job_id):
             stage = 'recipient_settings'
             settings(queue,live=True)
             recipient_subject = subject
+            visible_groups = broadcast or selected
+            if subject.endswith(' | 탐지 없음') and any(
+                    r.get('status') != 'ok' for r in job['input'].get('collection', {}).get('coverage', [])):
+                recipient_subject = subject.removesuffix(' | 탐지 없음') + ' | 수집원 오류'
             recipient_body = body if not broadcast else (owner_body if address == OWNER_EMAIL else executive_body)
             if broadcast and low_score and address == ERROR_EMAIL:
                 # Explicitly configured Gmail recipients retain their normal report;
                 # an added diagnostic copy contains only below-threshold issues.
                 if address in configured_targets:
                     recipient_body = body
+                    visible_groups = selected
                 else:
                     recipient_subject += f' | {low_score_label} · 본인 전용'
                     recipient_body = low_score_body
+                    visible_groups = low_score
+            if trends.suspect(visible_groups):
+                recipient_subject += ' | 앱 장애 의심'
             headers = {'to': report_to, 'cc': report_cc} if report_to and address in configured_targets else {}
             payload = message(recipient_subject,recipient_body,sender,address,**headers)
             message_id = message_from_string(payload)['Message-ID']
@@ -429,7 +448,7 @@ def auxiliary_payloads(job, result, preview=None):
     selected, deferred = common.selected_groups(result)
     if preview is None:
         from negative_mail import render as render_mail
-        broadcast = common.broadcast_groups(result, selected)
+        broadcast = common.broadcast_groups(result, selected, job)
         broadcast_ids = {g['group_id'] for g in broadcast}
         low_score = [g for g in selected if g['group_id'] not in broadcast_ids]
         preview = {'html': render_mail(job, result, inputs, posts, selected, deferred, production=True),

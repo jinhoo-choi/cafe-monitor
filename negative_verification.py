@@ -21,6 +21,7 @@ import smtplib
 from urllib.parse import urlparse
 
 import jsonschema
+import negative_app_reviews as apps
 from cookie_auth import collector_auth
 from negative_sources import ALIASES, brand_present, cafe_detail, other_only
 
@@ -170,7 +171,7 @@ def item(post_id, title, body, url, source, dataset, date_str='', previous_score
             'previous_score': previous_score, 'reference_run': reference_run}
 
 
-def collect(queue, fixture_id=None, production=False):
+def collect(queue, fixture_id=None, production=False, completed_reviews=None):
     settings = config()
     if production:
         from negative_subscription import settings as production_settings
@@ -346,6 +347,12 @@ def collect(queue, fixture_id=None, production=False):
                 record['error_type'] = type(error).__name__
         context.close()
         browser.close()
+    app_context = {}
+    if production:
+        cutoff = now()
+        inputs.extend(apps.collect(seen, coverage, cutoff))
+        app_context = {'app_cutoff': cutoff.isoformat(),
+                       'app_history': apps.history(completed_reviews or {}, seen, cutoff)}
     by_id = {}
     for entry in inputs:
         if entry['post_id'] not in by_id or entry['dataset'] == 'historical':
@@ -359,7 +366,7 @@ def collect(queue, fixture_id=None, production=False):
            'job_id': job_id, 'status': 'pending', 'created_at': now().isoformat(),
            'expires_at': (now()+timedelta(minutes=settings['job_ttl_minutes'])).isoformat(),
            'input': {'policy_version': POLICY, 'policy_hash': policy_hash(), 'seen_hash': state_hash, 'items': list(by_id.values()),
-                     'collection': {'coverage': coverage, 'historical': historical, 'cookie_loaded': cookie_loaded,
+                     'collection': {**app_context, 'coverage': coverage, 'historical': historical, 'cookie_loaded': cookie_loaded,
                                     'cookie_expiring': cookie_expiring, 'cookie_auth_status': cookie_auth_status,
                                     'cookie_auth_verified': cookie_auth_verified}},
            'receipts': {}, 'paid_ai_calls': 0}
@@ -407,7 +414,8 @@ def validate(job, result, allow_production=False):
         raise ValueError('전체 입력 ID 누락·중복·추가')
     for identifier, post in results.items():
         source = inputs[identifier]
-        if not valid_url(source['url']):
+        is_app = apps.validate_source(source, job['input'].get('collection', {}))
+        if not is_app and not valid_url(source['url']):
             raise ValueError('검수 원문 URL 오류')
         if not body_available(source) and post['verdict'] != 'needs_review':
             raise ValueError('본문 미확보는 확인필요로 보류')
@@ -421,7 +429,9 @@ def validate(job, result, allow_production=False):
             raise ValueError('유한한 점수만 허용')
         if ((score is not None and score >= 2) or post['urgency'] == 'high') and post['reviewed'] is not True:
             raise ValueError('높은 강도·긴급 사안 검토 미완료')
-        if post['verdict'] == 'negative' and (not source.get('target_present') or not brand_present(source['title']+' '+source['body_excerpt'])):
+        if is_app and post['verdict'] == 'negative' and post['company_attribution'] != 'KIS':
+            raise ValueError('앱 리뷰 회사 귀속 불일치')
+        if not is_app and post['verdict'] == 'negative' and (not source.get('target_present') or not brand_present(source['title']+' '+source['body_excerpt'])):
             raise ValueError('한국투자증권 실제 언급 없음')
         if post['verdict'] == 'negative' and not any(e['field']=='body_excerpt' for e in post['evidence_quotes']):
             raise ValueError('부정 판정에는 제목 외 본문 근거 필요')
@@ -444,6 +454,8 @@ def validate(job, result, allow_production=False):
             raise ValueError('그룹에 비부정·확인필요 또는 외부 대표 ID')
         if len({results[m]['category'] for m in members}) != 1 or len({inputs[m]['dataset'] for m in members}) != 1:
             raise ValueError('다른 증상·현재/과거 회차의 과도한 묶음')
+        if len(members) > 1 and any(inputs[m].get('source') in apps.STORES for m in members):
+            raise ValueError('앱 리뷰는 개별 판정 후 별도 경보로 집계')
         grouped += members
         group_ids.append(group['group_id'])
     if set(grouped) != negative or len(grouped) != len(set(grouped)) or len(group_ids) != len(set(group_ids)):
@@ -460,12 +472,20 @@ def selected_groups(result):
     return ordered[:bound], ordered[bound:]
 
 
-def broadcast_groups(result, groups):
+def broadcast_groups(result, groups, job=None):
     threshold = json.loads(Path('negative_policy.json').read_text(encoding='utf-8'))['score']['threshold']
     if type(threshold) is not int or threshold != 2:
         raise ValueError('전체발송 기준은 사용자 승인된 2점 이상만 허용')
     posts = {p['post_id']:p for p in result['posts']}
-    return [g for g in groups if any(posts[m]['score'] >= threshold for m in g['member_post_ids'])]
+    trends = apps.Trends(job, result) if job else None
+    def allowed(group):
+        members = group['member_post_ids']
+        if any(m.partition(':')[0] in apps.STORES for m in members):
+            key = members[0]
+            return (len(members) == 1 and posts[key]['score'] >= threshold and trends is not None
+                    and bool(trends.alert(key)))
+        return any(posts[m]['score'] >= threshold for m in members)
+    return [g for g in groups if allowed(g)]
 
 
 def render(job, result, production=False):

@@ -1,5 +1,6 @@
 """기존 메일 HTML의 순수 렌더러. API·SMTP·이력을 호출하지 않는다."""
 import html
+import negative_app_reviews as apps
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -19,6 +20,20 @@ def severity_colors(score):
 def build_card(post, idx, total):
     title    = html.escape(post["title"])
     url      = html.escape(post["url"], quote=True)
+    if post.get('source') in apps.STORES:
+        summary = html.escape(' '.join(post['summary'].split()))
+        detail = html.escape(post['concentration'])
+        original = f'<a href="{url}">원문 보기</a>'
+        if post['source'] == 'app_ios':
+            # Apple strips reviewId on redirect. Supply the official rolling RSS too.
+            feed = html.escape(post['feed'], quote=True)
+            original = (f'<a href="{url}">스토어</a> · <a href="{feed}">원문 보기 '
+                        f'(RSS 리뷰 ID {html.escape(post["review_id"])})</a>')
+        return (f'<table width="100%" style="border-bottom:1px solid #ececec"><tr>'
+                f'<td style="padding:18px 28px;font-size:14px;line-height:1.6">'
+                f'<strong>{title}</strong><br>{summary}<br>'
+                f'<small>{post["cafe_name"]} · {detail} · 부정 강도 {post["score"]}/10 · '
+                f'{original}</small></td></tr></table>')
     keyword  = html.escape(post["matched_kw"])
     score    = post["score"]
     accent, tint = severity_colors(score)
@@ -156,7 +171,9 @@ def render_email(alert_posts, crawled_count, keyword_count, unresolved_posts=Non
         banner_badge = f"AI 부정여론 탐지 · {total}건"
         blog_count = sum(1 for p in alert_posts if p.get("source") == "blog")
         cafe_count = total - blog_count
-        if blog_count and cafe_count:
+        if any(p.get("source") in apps.STORES for p in alert_posts):
+            banner_title = f"부정 언급 {total}건 탐지"
+        elif blog_count and cafe_count:
             banner_title = f"부정 언급 {total}건 탐지 (카페 {cafe_count} · 블로그 {blog_count})"
         elif blog_count:
             banner_title = f"네이버 블로그 부정 언급 {total}건 탐지"
@@ -256,6 +273,7 @@ def render_email(alert_posts, crawled_count, keyword_count, unresolved_posts=Non
           </p>
         </td>
       </tr>
+      <!--source-breakdown-->
       {notice_html}<tr><td style="padding:0;">{cards_html}</td></tr>
       {unresolved_html}
       {_references(references)}
@@ -314,7 +332,12 @@ def _metadata(source, coverage):
     cafe = source['post_id'].split(':', 1)[0]
     name = ('네이버 블로그' if source.get('source') == 'blog' else
             next((row.get('name', cafe) for row in coverage if row.get('source') == cafe), cafe))
-    return {'title': source['title'], 'url': source['url'],
+    title = source['title']
+    if source.get('source') in apps.STORES:
+        name = source['app_name']
+        version = 'v' + source['version'] if source['version'] else '버전 미상'
+        title = f"[{apps.LABEL[source['source']]} · {version} · ★{source['rating']}] {title or name}"
+    return {'title': title, 'url': source['url'],
             'source': source.get('source', 'cafe'), 'cafe_name': html.escape(name),
             'post_time': post_time, 'date_str': html.escape(source.get('date_raw') or '')}
 
@@ -393,6 +416,7 @@ def _status_email(crawled_count, keyword_count, notices, instant, test):
 <table width="600" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;width:100%;background:#fff;border:1px solid #d5d9e0;">
 <tr><td style="background:{color};padding:20px 28px;"><p style="margin:0 0 4px;font-size:16px;font-weight:bold;color:#fff;">{heading}</p>
 <p style="margin:0;font-size:11px;color:#fff;">{label} · {instant.strftime('%Y.%m.%d %H:%M')} KST</p></td></tr>
+<!--source-breakdown-->
 <tr><td style="padding:24px 28px;font-size:13px;color:#555;line-height:1.8;">{html.escape(text)}<br><br>크롤링 {crawled_count}건 · 키워드 탐지 {keyword_count}건</td></tr>
 <tr><td style="background:#f8f8f8;border-top:1px solid #ececec;padding:12px 20px;text-align:center;font-size:11px;color:#aaa;line-height:1.8;">탐지 키워드 : 한국투자증권, 한투, 뱅키스, BanKIS<br>담당자 : 최진후 차장<br>Powered by ChatGPT 구독 · 자동 수집 및 감성 분석</td></tr>
 </table></td></tr></table></body></html>'''
@@ -401,12 +425,46 @@ def _status_email(crawled_count, keyword_count, notices, instant, test):
 def render(job, result, inputs, posts, selected, deferred, production=False, executive=False):
     if executive:
         from negative_verification import broadcast_groups
-        selected = broadcast_groups(result, selected)
+        selected = broadcast_groups(result, selected, job)
+    collection = job['input'].get('collection', {})
+    trends = apps.Trends(job, result)
+    header = _source_header(collection, inputs, posts, selected, executive, trends)
+    body = _render(job, inputs, posts, selected, deferred, production, executive, trends)
+    return body.replace('<!--source-breakdown-->', header, 1)
+
+
+def _source_header(collection, inputs, posts, selected, executive, trends):
+    if 'app_cutoff' not in collection:
+        return ''
+    visible = {m for group in selected for m in group['member_post_ids']}
+    sources = [item.get('source') for key, item in inputs.items() if not executive or key in visible]
+    ios, aos = sources.count('app_ios'), sources.count('app_aos')
+    scope = '보고 대상' if executive else '분석 입력'
+    overview = f'{scope} · 카페·블로그 {len(sources)-ios-aos}건 · 앱 리뷰 {ios+aos}건 (iOS {ios} / AOS {aos})'
+    warnings = {}
+    for identifier in sorted(visible):
+        warning = trends.alert(identifier)
+        if warning and posts[identifier]['score'] >= 2:
+            source = inputs[identifier]
+            label = source['app_name']
+            if trends.concentration(identifier, incident=True) >= 2:
+                label += f" {apps.LABEL[source['source']]} v{source['version']}"
+            warnings[label + ' · ' + warning] = None
+    header = (f'<tr><td style="padding:12px 28px;font-size:13px;color:#284464">'
+              f'{html.escape(overview)}</td></tr>')
+    header += ''.join(_notice('앱 리뷰 경보 · ' + warning) for warning in warnings)
+    return header
+
+
+def _render(job, inputs, posts, selected, deferred, production, executive, trends):
     collection = job['input'].get('collection', {})
     coverage = collection.get('coverage', [])
     crawled_count = sum(row.get('listed', 0) for row in coverage) if coverage else len(inputs)
     keyword_count = len(inputs)
     notices = []
+    for row in coverage:
+        if row.get('source') in apps.STORES and row.get('status') != 'ok':
+            notices.append(f"수집원 오류 · {row['name']}")
     failures = sum(row.get('status') != 'ok' for row in coverage)
     if failures:
         notices.append(f'수집원 오류·접근 보류 {failures}곳 — 접근하지 못한 범위는 미확인입니다.')
@@ -426,6 +484,12 @@ def render(job, result, inputs, posts, selected, deferred, production=False, exe
         identifier = max(group['member_post_ids'], key=lambda m: (posts[m]['score'], m==group['representative_post_id']))
         source, post = inputs[identifier], posts[identifier]
         value = _metadata(source, coverage)
+        if source.get('source') in apps.STORES:
+            if source['source'] == 'app_ios':
+                value['review_id'] = identifier.partition(':')[2]
+                value['feed'] = apps.apple_feed(source['store_id']) + '#:~:text=' + value['review_id']
+            count = trends.concentration(identifier)
+            value['concentration'] = f'24시간 동일 버전 부정 리뷰 {count}건' if count else '버전 집중 여부 미확인'
         value.update(matched_kw=_keywords(source), score=post['score'], summary=post['summary'], reply=post['reply_draft'],
                      urgency='high' if any(posts[m]['urgency']=='high' for m in group['member_post_ids']) else post['urgency'])
         value['related_posts'] = [_metadata(inputs[m], coverage) for m in group['member_post_ids'] if m != identifier]
