@@ -508,6 +508,45 @@ class VerificationRegression(unittest.TestCase):
                 self.assertFalse(bot.body_available(source))
         self.assertTrue(bot.readable_body('한투 앱 먹통'))
 
+    def test_public_fallback_is_bound_to_identity_permission_title_and_time(self):
+        import negative_sources as sources
+        cafe = dict(id='public', num_id='100', login_required=False)
+        post = dict(post_id='101', title='신한투자증권 안내',
+                    url='https://cafe.naver.com/f-e/cafes/100/articles/101')
+        article = dict(id=101, subject=post['title'], isReadable=True, isOpen=True,
+                       isBlind=False, writeDate=1704067200000,
+                       contentHtml='<p>타사 안내</p><script>한투</script><p>내용</p>')
+        module = MagicMock()
+        module.get_post_detail.return_value = ('', '')
+        with patch.object(sources.requests, 'get') as get:
+            get.return_value.status_code = 200
+            get.return_value.json.return_value = {'result': dict(cafeId=100, articleId=101, article=article)}
+            body, details = sources.cafe_detail(module, None, cafe, post, {})
+            module.get_post_detail.assert_not_called()
+            self.assertFalse(get.call_args.kwargs['allow_redirects'])
+            self.assertEqual(details['date_str'], '2024.01.01. 09:00')
+            self.assertEqual(body, '타사 안내\n내용')
+            self.assertTrue(sources.other_only(post['title'], body))
+            for key, value in [('id', 999), ('subject', 'changed'), ('isOpen', False),
+                               ('isBlind', True), ('isReadable', False), ('writeDate', None)]:
+                with patch.dict(article, {key:value}):
+                    self.assertFalse(sources.public_article(cafe, post)[0])
+            get.return_value.status_code = 401
+            self.assertEqual(sources.public_article(cafe, post), ('', 'http_401'))
+            get.reset_mock()
+            sources.cafe_detail(module, None, dict(cafe, login_required=True), post, {})
+            get.assert_not_called()
+
+    def test_competitor_filter_keeps_comparisons_and_unknown_bodies(self):
+        from negative_sources import other_only
+        self.assertIn('BanKIS', bot.collector().KEYWORDS)
+        for name in ('신한투자증권', '대한투자증권'):
+            self.assertTrue(other_only(name, '수수료 안내입니다'))
+            self.assertFalse(other_only(name, ''))
+            for alias in ('한국투자증권', '한투', '뱅키스', 'bAnKiS'):
+                self.assertFalse(other_only(name, '비교 대상은 '+alias+'입니다'))
+                self.assertFalse(other_only(name+' vs '+alias, '차이가 있나요'))
+
     def test_shinhan_name_is_not_kis_short_alias(self):
         self.assertFalse(bot.brand_present('신한투자증권 고객센터 불만'))
         self.assertFalse(bot.brand_present('대한투자증권'))

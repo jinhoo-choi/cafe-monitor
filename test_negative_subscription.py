@@ -673,6 +673,50 @@ class ProductionRegression(unittest.TestCase):
         with self.assertRaises(RuntimeError):bot.consume(self.queue,self.job['job_id'])
         self.assertEqual(self.server.sendmail.call_count,2)
 
+    def test_cookie_notice_uses_kst_collection_not_delivery_hour(self):
+        import negative_mail as mail
+        for hour in (8, 15, 22):
+            job = dict(created_at=f'2026-12-24T{hour:02d}:01:00+09:00',
+                       mail_rendered_at='2026-12-24T09:12:00+09:00', input={})
+            for coverage in ([], [{'status':'cookie_required'}]):
+                collection = dict(coverage=coverage, cookie_expiring=['NID_AUT'])
+                job['input']['collection'] = collection
+                body = mail.render(job, {}, {}, {}, [], [], production=True)
+                self.assertEqual('재등록' in body, hour == 8)
+                self.assertIn('담당자 : 최진후 차장', body)
+                if coverage:
+                    self.assertIn('접근 보류 1곳', body)
+                    self.assertEqual(mail.status_suffix(collection, {}, {}), ' | 수집 제한')
+
+    def test_promo_is_owner_reference_only_and_never_seen(self):
+        from email import message_from_string
+        from email.policy import default
+        import negative_mail as mail
+        src = self.job['input']['items'][0]
+        src.update(body_status='missing', body_excerpt='', source='cafe')
+        row = self.result['posts'][0]
+        row.update(verdict='needs_review', score=None, category='unresolved',
+                   urgency='normal', evidence_quotes=[])
+        self.result['groups'] = []
+        inputs, posts = {row['post_id']:src}, {row['post_id']:row}
+        for title in ('한국투자증권 특판 발행어음 연 5.1%, 1년 만기 이자 계산해 봤습니다',
+                      '한국투자증권 해외주식 WELCOME PACK 미국주식 수수료 0.06% 우대 이벤트'):
+            for suffix in (' 미지급', ' 로그인 오류', ' 먹통', ' 왜 안되나요?', ' 불만', ''):
+                src['title'] = title + suffix
+                self.assertEqual(bool(mail.split_reviews(inputs, posts)[0]), bool(suffix))
+        self.rehash()
+        self.reload_queue()
+        bot.consume(self.queue, self.job['job_id'])
+        call = self.server.sendmail.call_args
+        self.assertEqual(call.args[1], [bot.ERROR_EMAIL])
+        msg = message_from_string(call.args[2], policy=default)
+        self.assertIn('저위험 보류', msg['Subject'])
+        body = msg.get_payload(0).get_content()
+        self.assertIn(src['title'], body)
+        self.assertNotIn('확인필요', body)
+        self.assertEqual(json.loads(self.path.read_text()), {})
+        self.assertEqual(self.queue.get(self.queue.path)[0]['processed_ids'], [])
+
     def test_no_negative_sends_only_gmail_and_holds_missing_body(self):
         self.job['input']['items'][0]['body_status']='missing'
         self.result['posts'][0].update(verdict='needs_review',score=None,category='unresolved',urgency='watch',evidence_quotes=[])

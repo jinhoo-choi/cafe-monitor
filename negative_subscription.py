@@ -344,7 +344,8 @@ def consume_checked(queue, job_id):
         if selected and not broadcast:
             subject += f' | {low_score_label} · 본인 전용'
         elif not selected:
-            subject += ' | 확인필요' if any(p['verdict']=='needs_review' for p in posts.values()) else ' | 탐지 없음'
+            from negative_mail import status_suffix
+            subject += status_suffix(job['input'].get('collection', {}), inputs, posts)
         for address,key in zip(targets,keys):
             stage = 'recipient_settings'
             settings(queue,live=True)

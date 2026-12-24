@@ -22,23 +22,16 @@ from urllib.parse import urlparse
 
 import jsonschema
 from cookie_auth import collector_auth
+from negative_sources import ALIASES, brand_present, cafe_detail, other_only
 
 from negative_queue import BOT_ID, JOB_ID, POLICY, PREFIX, REPOSITORY, digest, now
 
 KST = timezone(timedelta(hours=9))
 MASKS = ('[이메일]', '[연락처]', '[계좌]', '[주민번호]', '[외부주소]')
-ALIASES = ('한국투자증권', '한투', '뱅키스', 'BanKIS')
 
 
 def policy_hash():
     return digest(json.loads(Path('negative_policy.json').read_text(encoding='utf-8')))
-
-
-def brand_present(text):
-    folded = text.casefold()
-    return ('한국투자증권' in folded or '뱅키스' in folded
-            or re.search(r'(?<![A-Za-z])bankis(?![A-Za-z])',folded) is not None
-            or re.search(r'(?<![가-힣A-Za-z])한투',text) is not None)
 
 
 def readable_body(text):
@@ -240,9 +233,8 @@ def collect(queue, fixture_id=None, production=False):
                     if identifier in seen:
                         continue
                     record['unseen'] += 1
-                    details = {}
                     try:
-                        _, full_body = module.get_post_detail(page, post['url'], cafe['id'], details=details)
+                        full_body, details = cafe_detail(module, page, cafe, post, record)
                     except Exception as error:
                         record['status'] = 'partial_error'
                         record.setdefault('failed_posts', []).append({'post_id': identifier,
@@ -250,6 +242,9 @@ def collect(queue, fixture_id=None, production=False):
                         entry = item(identifier, post['title'], '', post['url'], 'cafe', 'live', post.get('date_str', ''))
                         inputs.append(entry)
                         record['selected'] += 1
+                        continue
+                    if other_only(post['title'], full_body):
+                        record['excluded_other'] = record.get('excluded_other', 0) + 1
                         continue
                     date_raw = details.get('date_str', post.get('date_str', ''))
                     dated = published(date_raw)
@@ -288,6 +283,9 @@ def collect(queue, fixture_id=None, production=False):
                     inputs.append(item(identifier, post.get('title') or '제목 미수집', '',
                         post['url'], 'blog', 'live', post.get('date_str', '')))
                     record['selected'] += 1
+                    continue
+                if other_only(detail['title'] or '', detail.get('body_full') or ''):
+                    record['excluded_other'] = record.get('excluded_other', 0) + 1
                     continue
                 known_date = published(detail['date_str'])
                 if known_date:
@@ -415,9 +413,9 @@ def validate(job, result, allow_production=False):
             raise ValueError('본문 미확보는 확인필요로 보류')
         if source.get('collection_window_uncertain') and post['verdict'] != 'needs_review':
             raise ValueError('게시 시각·24시간 범위 미확인은 확인필요로 보류')
-        visible_target = any(a.casefold() in (source['title']+' '+source['body_excerpt']).casefold() for a in ALIASES)
+        visible_target = brand_present(source['title']+' '+source['body_excerpt'])
         if source.get('target_present') and not visible_target and post['verdict'] != 'needs_review':
-            raise ValueError('대상 언급 문단 누락은 확인필요로 보류')
+            raise ValueError('대상 언급 문단 누락은 확인필요로 보류 (실제 언급 확인 불가)')
         score = post['score']
         if score is not None and (type(score) not in {int,float} or not math.isfinite(score)):
             raise ValueError('유한한 점수만 허용')

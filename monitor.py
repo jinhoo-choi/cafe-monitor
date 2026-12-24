@@ -18,6 +18,7 @@ import random
 import time
 import urllib.parse
 import requests
+from negative_sources import ALIASES, brand_present
 from pathlib import Path
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -144,7 +145,7 @@ CAFES = [
     {"id": "moneyinsights",    "num_id": "31449216", "name": "돈이 되는 모든 정보", "login_required": False},
 ]
 
-KEYWORDS    = ["한국투자증권", "한투", "뱅키스"]
+KEYWORDS    = list(ALIASES)
 DB_FILE      = "seen_posts.json"
 TIME_WINDOW = 24   # 탐지 범위 (시간) - 24시간 기준, 일 1회 발송
 
@@ -789,8 +790,8 @@ def get_post_detail(page, post_url, cafe_id, details=None):
             try:
                 for frame in page.frames:
                     if "ca-fe" in (frame.url or ""):
-                        snippet = frame.inner_text("body")[:150].replace("\n", " ")
-                        log(f"  [진단] 본문 미수집 화면: {snippet}")
+                        size = len(frame.inner_text("body", timeout=1200).strip())
+                        log(f"  [진단] 본문 미수집 프레임 글자 수: {size}")
                         break
             except Exception:
                 pass
@@ -805,7 +806,7 @@ def get_post_detail(page, post_url, cafe_id, details=None):
         body = _attempt(nav_timeout=20000, selector_timeout=12000)
 
     if not body:
-        log("  본문 비어 있음 (재시도 후에도 실패) - 제목만으로 AI 분석 진행")
+        log("  본문 비어 있음 (브라우저 재시도 후에도 실패)")
 
     return body[:2000], body
 
@@ -1598,7 +1599,7 @@ def main():
                         # 전체 본문(body_full) 기준으로 검증해 긴 글 후반부 언급도 정확히 탐지
                         if body_full:
                             title_body_check = (post["title"] + " " + body_full)
-                            if not any(kw in title_body_check for kw in KEYWORDS):
+                            if not brand_present(title_body_check):
                                 log(f"  키워드 미확인 - 댓글 매칭 추정(본문에 없음), AI 분석 생략")
                                 mark_seen(f"{cafe_id}:{post['post_id']}")
                                 continue
@@ -1687,7 +1688,7 @@ def main():
                     # 전체 본문(body_full) 기준 - 긴 글 후반부 언급도 정확히 탐지
                     if body_full:
                         title_body_check = title + " " + body_full
-                        if not any(kw in title_body_check for kw in KEYWORDS):
+                        if not brand_present(title_body_check):
                             log(f"  키워드 미확인(본문에 없음), AI 분석 생략")
                             mark_seen(f"blog:{post['post_id']}")
                             continue
