@@ -145,7 +145,7 @@ def build_card(post, idx, total):
     <!--[if true]></td></tr></table><![endif]-->"""
 
 
-def render_email(alert_posts, crawled_count, keyword_count, unresolved_posts=None, now_kst=None, notice_html="", test_badge="", review_label="본문 미수집", review_note=""):
+def render_email(alert_posts, crawled_count, keyword_count, unresolved_posts=None, now_kst=None, notice_html="", test_badge="", review_label="본문 미수집", review_note="", references=None):
     unresolved_posts = unresolved_posts or []
     total    = len(alert_posts)
     banner_color, _ = severity_colors(max((p["score"] for p in alert_posts), default=1))
@@ -162,6 +162,10 @@ def render_email(alert_posts, crawled_count, keyword_count, unresolved_posts=Non
             banner_title = f"네이버 블로그 부정 언급 {total}건 탐지"
         else:
             banner_title = f"네이버 카페 부정 언급 {total}건 탐지"
+    elif not unresolved_posts and references:
+        banner_color = '#526878'
+        banner_badge = f'참고 · 저위험 보류 {len(references)}건'
+        banner_title = '본문 미수집 · 판정 보류'
     else:
         subject      = f"[부정여론 탐지] {now_kst.strftime('%m')}월 {now_kst.strftime('%d')}일 {now_kst.strftime('%H')}시 기준 | 확인필요"
         banner_badge = f"확인필요 · {review_label} {len(unresolved_posts)}건"
@@ -254,11 +258,12 @@ def render_email(alert_posts, crawled_count, keyword_count, unresolved_posts=Non
       </tr>
       {notice_html}<tr><td style="padding:0;">{cards_html}</td></tr>
       {unresolved_html}
+      {_references(references)}
       <tr>
         <td style="background:#f8f8f8;border-top:1px solid #ececec;
                    padding:12px 20px;text-align:center;
                    font-size:11px;color:#aaa;line-height:1.8;">
-          탐지 키워드 : 한국투자증권, 한투, 뱅키스<br>
+          탐지 키워드 : 한국투자증권, 한투, 뱅키스, BanKIS<br>
           담당자 : 최진후 차장<br>
           <span style="color:#ccc;">Powered by ChatGPT 구독 · 자동 수집 및 감성 분석</span>
           <br><br>
@@ -322,6 +327,53 @@ def _keywords(source):
     return ' · '.join(values)
 
 
+# Full matches only. Unknown qualifiers, questions and complaints stay prominent.
+_PROMO = re.compile(
+    r'(?:한국투자증권|한투|뱅키스|BanKIS)\s*'
+    r'(?:(?:특판\s*)?발행어음\s*(?:연\s*\d+(?:\.\d+)?%[, ]*)?'
+    r'(?:\d+(?:년|개월)\s*)?(?:만기\s*)?이자\s*계산(?:해\s*봤습니다)?'
+    r'|(?:(?:해외주식|미국주식|국내주식|WELCOME PACK|신규|계좌개설|수수료|'
+    r'\d+(?:\.\d+)?%|우대|할인|혜택|투자지원금)\s*)+이벤트(?:\s*안내)?)', re.I)
+
+
+def split_reviews(inputs, posts):
+    urgent, references = [], []
+    for identifier, post in posts.items():
+        if post['verdict'] != 'needs_review':
+            continue
+        source = inputs[identifier]
+        low = (source.get('source') in ('cafe', 'blog') and source.get('body_status') == 'missing'
+               and not source.get('body_excerpt', '').strip() and post.get('urgency') == 'normal'
+               and post.get('company_attribution') == 'KIS'
+               and _PROMO.fullmatch(source['title'].strip()))
+        (references if low else urgent).append(source)
+    return urgent, references
+
+
+def limited(collection):
+    return (any(row.get('status') != 'ok' for row in collection.get('coverage', []))
+            or bool(collection.get('cookie_auth_status') and collection.get('cookie_auth_verified') is not True))
+
+
+def status_suffix(collection, inputs, posts):
+    urgent, references = split_reviews(inputs, posts)
+    if urgent:
+        return ' | 확인필요'
+    if references:
+        return ' | 참고 · 저위험 보류'
+    return ' | 수집 제한' if limited(collection) else ' | 탐지 없음'
+
+
+def _references(rows):
+    if not rows:
+        return ''
+    links = ''.join(f'<li><a href="{html.escape(p["url"], quote=True)}">'
+                    f'{html.escape(p["title"])}</a> · {p["cafe_name"]}</li>' for p in rows)
+    return (f'<tr><td style="padding:16px 28px;color:#526878;font-size:13px;">'
+            f'참고 · 저위험 보류 {len(rows)}건 · 본문 미수집'
+            f'<ul>{links}</ul>제목상 행사 또는 이자 계산 안내로 보입니다. 본문을 확인할 때까지 판정을 보류합니다.</td></tr>')
+
+
 def _notice(text):
     if not text:
         return ''
@@ -342,7 +394,7 @@ def _status_email(crawled_count, keyword_count, notices, instant, test):
 <tr><td style="background:{color};padding:20px 28px;"><p style="margin:0 0 4px;font-size:16px;font-weight:bold;color:#fff;">{heading}</p>
 <p style="margin:0;font-size:11px;color:#fff;">{label} · {instant.strftime('%Y.%m.%d %H:%M')} KST</p></td></tr>
 <tr><td style="padding:24px 28px;font-size:13px;color:#555;line-height:1.8;">{html.escape(text)}<br><br>크롤링 {crawled_count}건 · 키워드 탐지 {keyword_count}건</td></tr>
-<tr><td style="background:#f8f8f8;border-top:1px solid #ececec;padding:12px 20px;text-align:center;font-size:11px;color:#aaa;line-height:1.8;">탐지 키워드 : 한국투자증권, 한투, 뱅키스<br>담당자 : 최진후 차장<br>Powered by ChatGPT 구독 · 자동 수집 및 감성 분석</td></tr>
+<tr><td style="background:#f8f8f8;border-top:1px solid #ececec;padding:12px 20px;text-align:center;font-size:11px;color:#aaa;line-height:1.8;">탐지 키워드 : 한국투자증권, 한투, 뱅키스, BanKIS<br>담당자 : 최진후 차장<br>Powered by ChatGPT 구독 · 자동 수집 및 감성 분석</td></tr>
 </table></td></tr></table></body></html>'''
 
 
@@ -357,13 +409,16 @@ def render(job, result, inputs, posts, selected, deferred, production=False, exe
     notices = []
     failures = sum(row.get('status') != 'ok' for row in coverage)
     if failures:
-        notices.append(f'수집원 오류·접근 보류 {failures}곳 — 수집 실패를 탐지 없음으로 간주하지 않습니다.')
-    if any(row.get('status') == 'cookie_required' for row in coverage):
+        notices.append(f'수집원 오류·접근 보류 {failures}곳 — 접근하지 못한 범위는 미확인입니다.')
+    # Queue creation fixes the collection hour even when a follow-up sends later.
+    created = job.get('created_at')
+    morning = not created or datetime.fromisoformat(created).astimezone(KST).hour == 8
+    if morning and any(row.get('status') == 'cookie_required' for row in coverage):
         notices.append('네이버 로그인 쿠키 확인 필요 — NAVER_COOKIES_JSON 재등록 필요')
-    elif collection.get('cookie_expiring'):
+    elif morning and collection.get('cookie_expiring'):
         notices.append('네이버 쿠키 7일 내 만료 예정(' + ', '.join(collection['cookie_expiring']) + ') — 재등록 준비')
     if collection.get('cookie_auth_status') and collection.get('cookie_auth_verified') is not True:
-        notices.append('회원 전용 본문 인증 미확인 — 쿠키 이름 존재나 공개 홈 접근을 정상 인증으로 간주하지 않습니다.')
+        notices.append('회원 전용 본문 인증 미확인')
     if deferred:
         notices.append(f'이월 이슈 {len(deferred)}건 — 다음 회차 확인 대상입니다.')
     alerts = []
@@ -376,22 +431,24 @@ def render(job, result, inputs, posts, selected, deferred, production=False, exe
         value['related_posts'] = [_metadata(inputs[m], coverage) for m in group['member_post_ids'] if m != identifier]
         value['common_keywords'] = []
         alerts.append(value)
-    reviews = [_metadata(inputs[identifier], coverage) for identifier, post in posts.items() if post['verdict'] == 'needs_review']
+    urgent, references = split_reviews(inputs, posts)
+    reviews = [_metadata(source, coverage) for source in urgent]
     instant = (datetime.fromisoformat(job['mail_rendered_at']).astimezone(KST)
                if job.get('mail_rendered_at') else datetime.now(KST))
     if executive:
         if not alerts:
             raise ValueError('임원용 메일에는 확인된 부정 이슈가 필요합니다.')
         return render_email(alerts, crawled_count, keyword_count, now_kst=instant)
-    if not alerts and not reviews:
+    if not alerts and not reviews and not references:
         return _status_email(crawled_count, keyword_count, ' '.join(notices), instant, not production)
-    missing = sum(source.get('body_status') != 'collected' for identifier, source in inputs.items() if posts[identifier]['verdict'] == 'needs_review')
+    missing = sum(source.get('body_status') != 'collected' for source in urgent)
     review_label = '본문 미수집' if missing == len(reviews) else '본문·귀속 확인'
     review_note = ('본문을 가져오지 못해 AI 분석이 생략된 게시글입니다. 직접 확인해주세요.'
                    if missing == len(reviews) else '본문 또는 회사 귀속을 확인하지 못한 게시글입니다. 정상으로 간주하지 않고 재확인합니다.')
     return render_email(alerts, crawled_count, keyword_count, reviews,
                         now_kst=instant, notice_html=_notice(' '.join(notices)),
                         test_badge='[TEST] 본인 전용 · ' if not production else '',
-                        review_label=review_label, review_note=review_note)
+                        review_label=review_label, review_note=review_note,
+                        references=[_metadata(source, coverage) for source in references])
 
 
