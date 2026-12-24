@@ -424,7 +424,7 @@ def validate(job, result, allow_production=False):
         if source.get('collection_window_uncertain') and post['verdict'] != 'needs_review':
             raise ValueError('게시 시각·24시간 범위 미확인은 확인필요로 보류')
         visible_target = any(a.casefold() in (source['title']+' '+source['body_excerpt']).casefold() for a in ALIASES)
-        if not is_app and source.get('target_present') and not visible_target and post['verdict'] != 'needs_review':
+        if source.get('target_present') and not visible_target and post['verdict'] != 'needs_review':
             raise ValueError('대상 언급 문단 누락은 확인필요로 보류')
         score = post['score']
         if score is not None and (type(score) not in {int,float} or not math.isfinite(score)):

@@ -86,7 +86,7 @@ def eligible(rating, text):
 
 
 def review_item(source, store, row, cutoff):
-    from negative_verification import mask, readable_body
+    from negative_verification import brand_present, mask, readable_body
     url = link(source, store, row['id'])
     if not in_window(row['at'], cutoff):
         return None
@@ -104,7 +104,7 @@ def review_item(source, store, row, cutoff):
             'title': title, 'body_excerpt': text, 'url': url, 'dataset': 'live',
             'body_status': 'collected' if readable_body(text) else 'missing',
             'body_original_chars': len(body), 'body_excerpt_chars': len(text),
-            'body_truncated': False, 'target_present': True,
+            'body_truncated': False, 'target_present': brand_present(title + ' ' + text),
             'published_at': datetime.fromisoformat(row['at']).astimezone(KST).isoformat()}
 
 
