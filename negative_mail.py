@@ -1,5 +1,6 @@
 """기존 메일 HTML의 순수 렌더러. API·SMTP·이력을 호출하지 않는다."""
 import html
+import negative_app_reviews as apps
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -19,6 +20,14 @@ def severity_colors(score):
 def build_card(post, idx, total):
     title    = html.escape(post["title"])
     url      = html.escape(post["url"], quote=True)
+    if post.get('source') in apps.STORES:
+        summary = html.escape(' '.join(post['summary'].split()))
+        detail = html.escape(post['concentration'])
+        return (f'<table width="100%" style="border-bottom:1px solid #ececec"><tr>'
+                f'<td style="padding:18px 28px;font-size:14px;line-height:1.6">'
+                f'<strong>{title}</strong><br>{summary}<br>'
+                f'<small>{post["cafe_name"]} · {detail} · 부정 강도 {post["score"]}/10 · '
+                f'<a href="{url}">원문 보기</a></small></td></tr></table>')
     keyword  = html.escape(post["matched_kw"])
     score    = post["score"]
     accent, tint = severity_colors(score)
@@ -156,7 +165,9 @@ def render_email(alert_posts, crawled_count, keyword_count, unresolved_posts=Non
         banner_badge = f"AI 부정여론 탐지 · {total}건"
         blog_count = sum(1 for p in alert_posts if p.get("source") == "blog")
         cafe_count = total - blog_count
-        if blog_count and cafe_count:
+        if any(p.get("source") in apps.STORES for p in alert_posts):
+            banner_title = f"부정 언급 {total}건 탐지"
+        elif blog_count and cafe_count:
             banner_title = f"부정 언급 {total}건 탐지 (카페 {cafe_count} · 블로그 {blog_count})"
         elif blog_count:
             banner_title = f"네이버 블로그 부정 언급 {total}건 탐지"
@@ -309,7 +320,12 @@ def _metadata(source, coverage):
     cafe = source['post_id'].split(':', 1)[0]
     name = ('네이버 블로그' if source.get('source') == 'blog' else
             next((row.get('name', cafe) for row in coverage if row.get('source') == cafe), cafe))
-    return {'title': source['title'], 'url': source['url'],
+    title = source['title']
+    if source.get('source') in apps.STORES:
+        name = source['app_name']
+        version = 'v' + source['version'] if source['version'] else '버전 미상'
+        title = f"[{apps.LABEL[source['source']]} · {version} · ★{source['rating']}] {title or name}"
+    return {'title': title, 'url': source['url'],
             'source': source.get('source', 'cafe'), 'cafe_name': html.escape(name),
             'post_time': post_time, 'date_str': html.escape(source.get('date_raw') or '')}
 
@@ -330,7 +346,7 @@ def _notice(text):
             + html.escape(text) + '</td></tr>')
 
 
-def _status_email(crawled_count, keyword_count, notices, instant, test):
+def _status_email(crawled_count, keyword_count, notices, instant, test, overview=""):
     color = '#e65100' if notices else '#2e7d32'
     heading = '수집 상태 확인 필요' if notices else '탐지 없음 - 정상 실행'
     text = notices or '정상 실행되었으나 부정 탐지 게시글이 없습니다.'
@@ -341,7 +357,7 @@ def _status_email(crawled_count, keyword_count, notices, instant, test):
 <table width="600" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;width:100%;background:#fff;border:1px solid #d5d9e0;">
 <tr><td style="background:{color};padding:20px 28px;"><p style="margin:0 0 4px;font-size:16px;font-weight:bold;color:#fff;">{heading}</p>
 <p style="margin:0;font-size:11px;color:#fff;">{label} · {instant.strftime('%Y.%m.%d %H:%M')} KST</p></td></tr>
-<tr><td style="padding:24px 28px;font-size:13px;color:#555;line-height:1.8;">{html.escape(text)}<br><br>크롤링 {crawled_count}건 · 키워드 탐지 {keyword_count}건</td></tr>
+<tr><td style="padding:24px 28px;font-size:13px;color:#555;line-height:1.8;">{overview}{html.escape(text)}<br><br>크롤링 {crawled_count}건 · 키워드 탐지 {keyword_count}건</td></tr>
 <tr><td style="background:#f8f8f8;border-top:1px solid #ececec;padding:12px 20px;text-align:center;font-size:11px;color:#aaa;line-height:1.8;">탐지 키워드 : 한국투자증권, 한투, 뱅키스<br>담당자 : 최진후 차장<br>Powered by ChatGPT 구독 · 자동 수집 및 감성 분석</td></tr>
 </table></td></tr></table></body></html>'''
 
@@ -349,12 +365,23 @@ def _status_email(crawled_count, keyword_count, notices, instant, test):
 def render(job, result, inputs, posts, selected, deferred, production=False, executive=False):
     if executive:
         from negative_verification import broadcast_groups
-        selected = broadcast_groups(result, selected)
+        selected = broadcast_groups(result, selected, job)
     collection = job['input'].get('collection', {})
     coverage = collection.get('coverage', [])
     crawled_count = sum(row.get('listed', 0) for row in coverage) if coverage else len(inputs)
     keyword_count = len(inputs)
+    trends = apps.Trends(job, result)
+    overview = ''
+    if 'app_cutoff' in collection:
+        visible = {m for group in selected for m in group['member_post_ids']}
+        sources = [item.get('source') for key, item in inputs.items() if not executive or key in visible]
+        ios, aos = sources.count('app_ios'), sources.count('app_aos')
+        scope = '보고 대상' if executive else '분석 입력'
+        overview = f'{scope} · 카페·블로그 {len(sources)-ios-aos}건 · 앱 리뷰 {ios+aos}건 (iOS {ios} / AOS {aos})'
     notices = []
+    for row in coverage:
+        if row.get('source') in apps.STORES and row.get('status') != 'ok':
+            notices.append(f"수집원 오류 · {row['name']}")
     failures = sum(row.get('status') != 'ok' for row in coverage)
     if failures:
         notices.append(f'수집원 오류·접근 보류 {failures}곳 — 수집 실패를 탐지 없음으로 간주하지 않습니다.')
@@ -367,30 +394,44 @@ def render(job, result, inputs, posts, selected, deferred, production=False, exe
     if deferred:
         notices.append(f'이월 이슈 {len(deferred)}건 — 다음 회차 확인 대상입니다.')
     alerts = []
+    warnings = {}
     for group in selected:
         identifier = max(group['member_post_ids'], key=lambda m: (posts[m]['score'], m==group['representative_post_id']))
         source, post = inputs[identifier], posts[identifier]
         value = _metadata(source, coverage)
+        if source.get('source') in apps.STORES:
+            count = trends.concentration(identifier)
+            value['concentration'] = f'24시간 동일 버전 부정 리뷰 {count}건' if count else '버전 집중 여부 미확인'
+            warning = trends.alert(identifier)
+            if warning and post['score'] >= 2:
+                label = source['app_name']
+                if trends.concentration(identifier, incident=True) >= 2:
+                    label += f" {apps.LABEL[source['source']]} v{source['version']}"
+                warnings[label + ' · ' + warning] = None
         value.update(matched_kw=_keywords(source), score=post['score'], summary=post['summary'], reply=post['reply_draft'],
                      urgency='high' if any(posts[m]['urgency']=='high' for m in group['member_post_ids']) else post['urgency'])
         value['related_posts'] = [_metadata(inputs[m], coverage) for m in group['member_post_ids'] if m != identifier]
         value['common_keywords'] = []
         alerts.append(value)
     reviews = [_metadata(inputs[identifier], coverage) for identifier, post in posts.items() if post['verdict'] == 'needs_review']
+    header = (f'<tr><td style="padding:12px 28px;font-size:13px;color:#284464">'
+              f'{html.escape(overview)}</td></tr>') if overview else ''
+    header += ''.join(_notice('앱 리뷰 경보 · ' + warning) for warning in warnings)
     instant = (datetime.fromisoformat(job['mail_rendered_at']).astimezone(KST)
                if job.get('mail_rendered_at') else datetime.now(KST))
     if executive:
         if not alerts:
             raise ValueError('임원용 메일에는 확인된 부정 이슈가 필요합니다.')
-        return render_email(alerts, crawled_count, keyword_count, now_kst=instant)
+        return render_email(alerts, crawled_count, keyword_count, now_kst=instant, notice_html=header)
     if not alerts and not reviews:
-        return _status_email(crawled_count, keyword_count, ' '.join(notices), instant, not production)
+        return _status_email(crawled_count, keyword_count, ' '.join(notices), instant, not production,
+                             html.escape(overview) + '<br>' if overview else '')
     missing = sum(source.get('body_status') != 'collected' for identifier, source in inputs.items() if posts[identifier]['verdict'] == 'needs_review')
     review_label = '본문 미수집' if missing == len(reviews) else '본문·귀속 확인'
     review_note = ('본문을 가져오지 못해 AI 분석이 생략된 게시글입니다. 직접 확인해주세요.'
                    if missing == len(reviews) else '본문 또는 회사 귀속을 확인하지 못한 게시글입니다. 정상으로 간주하지 않고 재확인합니다.')
     return render_email(alerts, crawled_count, keyword_count, reviews,
-                        now_kst=instant, notice_html=_notice(' '.join(notices)),
+                        now_kst=instant, notice_html=header + _notice(' '.join(notices)),
                         test_badge='[TEST] 본인 전용 · ' if not production else '',
                         review_label=review_label, review_note=review_note)
 
