@@ -23,11 +23,17 @@ def build_card(post, idx, total):
     if post.get('source') in apps.STORES:
         summary = html.escape(' '.join(post['summary'].split()))
         detail = html.escape(post['concentration'])
+        original = f'<a href="{url}">원문 보기</a>'
+        if post['source'] == 'app_ios':
+            # Apple strips reviewId on redirect. Supply the official rolling RSS too.
+            feed = html.escape(post['feed'], quote=True)
+            original = (f'<a href="{url}">스토어</a> · <a href="{feed}">원문 보기 '
+                        f'(RSS 리뷰 ID {html.escape(post["review_id"])})</a>')
         return (f'<table width="100%" style="border-bottom:1px solid #ececec"><tr>'
                 f'<td style="padding:18px 28px;font-size:14px;line-height:1.6">'
                 f'<strong>{title}</strong><br>{summary}<br>'
                 f'<small>{post["cafe_name"]} · {detail} · 부정 강도 {post["score"]}/10 · '
-                f'<a href="{url}">원문 보기</a></small></td></tr></table>')
+                f'{original}</small></td></tr></table>')
     keyword  = html.escape(post["matched_kw"])
     score    = post["score"]
     accent, tint = severity_colors(score)
@@ -424,6 +430,9 @@ def _render(job, inputs, posts, selected, deferred, production, executive, trend
         source, post = inputs[identifier], posts[identifier]
         value = _metadata(source, coverage)
         if source.get('source') in apps.STORES:
+            if source['source'] == 'app_ios':
+                value['review_id'] = identifier.partition(':')[2]
+                value['feed'] = apps.apple_feed(source['store_id']) + '#:~:text=' + value['review_id']
             count = trends.concentration(identifier)
             value['concentration'] = f'24시간 동일 버전 부정 리뷰 {count}건' if count else '버전 집중 여부 미확인'
         value.update(matched_kw=_keywords(source), score=post['score'], summary=post['summary'], reply=post['reply_draft'],

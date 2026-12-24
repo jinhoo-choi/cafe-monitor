@@ -24,13 +24,16 @@ def link(source, store, identifier):
     if store not in STORES[source] or not re.fullmatch(REVIEW_ID[source], identifier):
         raise ValueError('스토어 또는 리뷰 ID 오류')
     if source == 'app_ios':
-        return f'https://apps.apple.com/kr/app/id{store}?see-all=reviews&reviewId={identifier}'
+        return f'https://apps.apple.com/kr/app/id{store}?see-all=reviews'
     return f'https://play.google.com/store/apps/details?id={store}&reviewId={identifier}&hl=ko&gl=KR'
 
 
+def apple_feed(store):
+    return f'https://itunes.apple.com/kr/rss/customerreviews/id={store}/sortBy=mostRecent/json'
+
+
 def apple(store):
-    url = f'https://itunes.apple.com/kr/rss/customerreviews/id={store}/sortBy=mostRecent/json'
-    with urlopen(url, timeout=12) as response:
+    with urlopen(apple_feed(store), timeout=12) as response:
         entries = json.load(response)['feed']['entry']
     if not isinstance(entries, list) or not entries:
         raise ValueError('빈 RSS 응답')
@@ -160,9 +163,10 @@ def signals(inputs, posts, identifiers):
         text = re.sub(r'\s', '', item['title'] + ' ' + item['body_excerpt'])
         category = {'app_access': '로그인', 'order_execution': '주문',
                     'withdrawal_settlement': '출금'}.get(post['category'])
-        problem = negative and bool(re.search(FAULT, text))
+        problem = (negative and post['claim_status'] != 'resolved_report'
+                   and bool(re.search(FAULT, text)))
         repeated = (problem and category and item['version'] and post['reviewed']
-                    and post['score'] >= 2 and post['claim_status'] != 'resolved_report'
+                    and post['score'] >= 2
                     and re.search(category + r'[^.!?]{0,14}(?:' + FAULT + ')', text))
         rows[key] = {'store': item['store_id'], 'app': item['app_name'], 'at': item['published_at'],
                      'version': item['version'], 'low': item['rating'] <= 2, 'negative': negative,

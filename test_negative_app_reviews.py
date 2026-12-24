@@ -188,6 +188,42 @@ class StoreDelivery(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '개별 판정'):
             common.validate(self.job, self.result, allow_production=True)
 
+    def test_subscription_collects_four_feeds_without_naver_login(self):
+        module = MagicMock()
+        module.CAFES = []
+        module.get_blog_post_list.return_value = []
+        android = dict(raw(3), id='fd316c23-0800-4210-83ab-c417fc12e870')
+        with patch.object(common, 'collector', return_value=module), \
+             patch.object(common, 'collector_auth', return_value=(False, 'unknown', False)), \
+             patch('playwright.sync_api.sync_playwright'), patch.object(common, 'now', return_value=CUTOFF), \
+             patch.dict(os.environ, {'GITHUB_RUN_ID': 'offline-stores'}), \
+             patch.object(apps, 'apple', side_effect=[[raw(1)], [raw(2)]]), \
+             patch.object(apps, 'google', side_effect=[[android], TimeoutError()]):
+            common.collect(self.queue, production=True)
+        job, _ = self.queue.get('jobs/negative-production-offline-stores.json')
+        data = job['input']
+        self.assertEqual(job['input_hash'], bot.digest(data))
+        self.assertEqual(job['paid_ai_calls'], 0)
+        self.assertEqual([i['post_id'] for i in data['items']], ['app_ios:1', 'app_ios:2', 'app_aos:' + android['id']])
+        self.assertEqual([c['status'] for c in data['collection']['coverage']], ['ok'] * 4 + ['error'])
+        self.smtp.assert_not_called()
+        self.assertEqual(json.loads(self.path.read_text()), {})
+
+    def test_low_star_cluster_and_missing_versions(self):
+        items = self.prepare([ORDER, ORDER])
+        for item in items:
+            item['version'] = ''
+        self.assertFalse(common.broadcast_groups(self.result, self.result['groups'], self.job))
+        self.prepare([UI] * 5)
+        messages = list(self.messages())
+        self.assertEqual(len(messages), 2)
+        for address, subject, body in messages:
+            self.assertIn('앱 장애 의심', subject)
+            self.assertEqual(body.count('오늘 ★1~2 리뷰 5건'), 1)
+            self.assertIn('json#:~:text=1', body)
+            self.assertIn('리뷰 ID', body)
+            self.assertNotEqual(address, bot.ERROR_EMAIL)
+
     def test_store_failure_no_normal_zero(self):
         self.prepare([])
         self.job['input']['collection']['coverage'] = [{'source':'app_aos', 'name':'AOS 한투', 'status':'error'}]
