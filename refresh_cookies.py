@@ -272,8 +272,12 @@ def run(mode='auto'):
             browser = playwright.chromium.launch(headless=True)
             try:
                 state = load_storage()
-                refreshed = {} if mode != 'check' else None
-                status = access_status(browser, state, urls, checks=checks, refreshed_state=refreshed)
+                if mode == 'check':
+                    refreshed = None
+                    status = access_status(browser, state, urls, checks=checks, compare_unknown=True)
+                else:
+                    refreshed = {}
+                    status = access_status(browser, state, urls, checks=checks, refreshed_state=refreshed)
                 access = status
                 if status == 'healthy':
                     changed = (refreshed and

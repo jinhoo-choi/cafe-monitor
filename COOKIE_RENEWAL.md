@@ -145,8 +145,30 @@ powershell -NoProfile -Command "Set-Clipboard -Value ''"
 두 게시글 모두 익명 상태에서 로그인/회원 접근 제한이 확인되고, 현재 쿠키의 별도 컨텍스트에서
 실제 본문이 확보될 때만 `healthy`로 본다. 공개 게시글, 삭제된 글, 등급 제한,
 네트워크 장애, HTML 메뉴, 공개 네이버 홈 HTTP 200은 인증 성공 근거로 사용하지 않는다.
-확인할 수 없는 경우 기존 수집 시도를 유지하면서 인증 미확인을 수집 메타데이터와 기존 HTML 안내에 표시한다.
+인증 미확인은 수집 메타데이터와 기존 HTML 안내에 표시한다.
 실제 인증 실패 또는 추가 인증 상태가 확인되면 회원 전용 수집을 보류하고 공개 범위는 계속 수집한다.
+
+### 익명 대조가 미확인일 때
+
+`monitor.yml`의 `check`가 실패하면 해당 작업에서 로컬 쿠키를 제거하고 공개 범위만 수집한다.
+`probe_unconfirmed`만으로 Secret 만료를 판정하거나 재로그인하지 않는다.
+`probe_checks.anonymous_details`의 두 항목을 각각 확인한다.
+
+- `navigation=timeout`은 문서 이동 제한(12초), `article_wait=timeout`은 이동 직전부터 시작한 본문 응답 대기(16초) 만료다.
+  대기 후 DOM 확인 중 늦게 수신한 응답은 `article_http_statuses`에 남을 수 있다.
+- `http_status`는 외부 문서 상태다. `final_host`, `frame_hosts`, `target_frame`으로 이동과 대상 프레임을 확인한다.
+  `target_child_frame`은 주소가 일치하는 하위 프레임이 있는지 나타낸다.
+  허용 목록 밖 호스트는 `other`로만 표시한다.
+- 숫자 ID 형식의 주소에서 `article_network.observer=active`이면 Chromium 네트워크 이벤트를 관측했다.
+  `xhr_observed`는 브라우저 요청 시작 신호다. 서버 수신을 보장하지 않는다.
+  `other_article_path`와 `other_article_origin`은 다른 경로·출처 관측 단서이며 API 변경의 확증은 아니다.
+- `preflight_wire_statuses=[403]`과 `xhr_failure=preflight_missing_allow_origin`은 브라우저의
+  OPTIONS 사전 요청이 거부되어 본문 응답을 읽지 못한 경우다. 쿠키 만료나 특정 국가 차단을 뜻하지 않는다.
+  사전 요청과 브라우저 내부의 HTTP 상태는 회원 제한이나 본문 확인의 근거로 사용하지 않는다.
+- 읽기 전용 `check`는 저장 쿠키가 유효 형식이고 카페 대상 프레임에 도달했으며 차단·통신 실패 신호가 없는
+  미확인 글에 한해 기존 쿠키로 비교한다. `partial_authenticated`와 `partial_authenticated_details`의 키는
+  1부터 시작하는 게시글 순번이다. 두 본문이 모두 보여도 익명 대조가 불충분하면 종료 코드 2를 유지한다.
+  이 비교는 로그인·세션 저장·알림을 실행하지 않는다.
 
 ## 갱신과 비밀값
 

@@ -156,16 +156,104 @@ def request_auth_transport(request, context):
     return value
 
 
+ARTICLE_HOSTS = {'article.cafe.naver.com', 'apis.naver.com', 'cafe.naver.com'}
+FRAME_HOSTS = {'cafe.naver.com', 'ca-fe.naver.com', 'nid.naver.com'}
+
+
+def _safe_host(url):
+    host = urlparse(url).hostname
+    return host if host in FRAME_HOSTS | ARTICLE_HOSTS else 'other'
+
+
+def _article_match(parsed, target):
+    return bool(target and parsed.scheme == 'https' and parsed.hostname in ARTICLE_HOSTS
+                and re.search(r'/cafes/' + target[1] + '/articles/' + target[2] + r'/?$', parsed.path))
+
+
+def _observe_network(page, target, detail):
+    """Passive Chromium diagnostics only. Preflight and wire events never prove access."""
+    if detail is None or not target:
+        return None
+    network = detail['article_network'] = {'observer': 'unavailable'}
+    requests = {}
+
+    def request(event):
+        key = event['requestId']
+        requests.pop(key, None)  # redirects may reuse an ID
+        req = event['request']
+        parsed = urlparse(req['url'])
+        if req['method'] == 'OPTIONS':
+            kind = 'preflight'
+        elif event.get('type') in {'Fetch', 'XHR'}:
+            kind = 'xhr'
+        else:
+            return
+        if _article_match(parsed, target):
+            requests[key] = kind
+            network[kind + '_observed'] = True
+        elif parsed.hostname == 'article.cafe.naver.com':
+            network['other_article_path'] = True
+        elif re.search(r'/cafes/' + target[1] + '/articles/' + target[2] + r'/?$', parsed.path):
+            network['other_article_origin'] = True
+
+    def wire(event):
+        kind = requests.get(event['requestId'])
+        if kind:
+            codes = network.setdefault(kind + '_wire_statuses', [])
+            if event['statusCode'] not in codes:
+                codes.append(event['statusCode'])
+
+    def failed(event):
+        kind = requests.get(event['requestId'])
+        if not kind:
+            return
+        cors = event.get('corsErrorStatus', {}).get('corsError', '')
+        if cors == 'PreflightMissingAllowOriginHeader':
+            reason = 'preflight_missing_allow_origin'
+        elif cors:
+            reason = 'preflight_cors' if cors.startswith('Preflight') else 'cors'
+        elif event.get('blockedReason'):
+            reason = 'browser_blocked'
+        elif event.get('canceled'):
+            reason = 'canceled'
+        else:
+            reason = {'net::ERR_TIMED_OUT': 'timeout', 'net::ERR_CONNECTION_TIMED_OUT': 'timeout',
+                      'net::ERR_NAME_NOT_RESOLVED': 'dns', 'net::ERR_CERT_AUTHORITY_INVALID': 'tls',
+                      'net::ERR_CONNECTION_RESET': 'reset'}.get(event.get('errorText'), 'network_error')
+        network[kind + '_failure'] = reason
+
+    session = None
+    try:
+        session = page.context.new_cdp_session(page)
+        session.on('Network.requestWillBeSent', request)
+        session.on('Network.responseReceivedExtraInfo', wire)
+        session.on('Network.loadingFailed', failed)
+        session.send('Network.enable')
+        network['observer'] = 'active'
+    except Exception:
+        # Unsupported browsers must still use the normal Playwright checks.
+        pass
+    return session
+
+
+def _wait_error(error):
+    if type(error).__name__ == 'TimeoutError':
+        return 'timeout'
+    if 'net::ERR_CERT_' in str(error):
+        return 'tls'
+    if 'net::ERR_NAME_NOT_RESOLVED' in str(error):
+        return 'dns'
+    return 'error'
+
+
 def page_status(page, url, diagnostic=None):
     """A public homepage or HTTP 200 never proves authenticated access."""
     target = re.search(r'/cafes/(\d+)/articles/(\d+)', urlparse(url).path)
     article_responses = []
     api_bodies = []
     def matching(response):
-        parsed = urlparse(response.url)
-        return bool(target and parsed.hostname in {'article.cafe.naver.com', 'apis.naver.com', 'cafe.naver.com'}
-            and re.search(r'/cafes/' + target[1] + '/articles/' + target[2] + r'/?$', parsed.path)
-            and response.request.resource_type in {'fetch', 'xhr'})
+        return (response.request.resource_type in {'fetch', 'xhr'}
+                and response.request.method != 'OPTIONS' and _article_match(urlparse(response.url), target))
     def capture(response):
         try:
             if diagnostic is not None and response.request.resource_type == 'document':
@@ -186,33 +274,43 @@ def page_status(page, url, diagnostic=None):
     if diagnostic is not None:
         diagnostic['browser_cookies_before_navigation'] = browser_cookie_presence(page.context, url)
     page.on('response', capture)
+    session = _observe_network(page, target, diagnostic)
     try:
         response = None
         try:
             # Article XHR can start after the sidebar has rendered. Register BEFORE navigation.
             with page.expect_response(matching, timeout=16000):
                 response = page.goto(url, wait_until='domcontentloaded', timeout=12000)
-        except Exception:
+        except Exception as error:
+            if diagnostic is not None:
+                stage = 'navigation' if response is None else 'article_wait'
+                diagnostic[stage] = _wait_error(error)
             if response is None:
                 raise
         if diagnostic is not None:
+            diagnostic.setdefault('article_wait', 'matched' if article_responses else 'no_response')
             diagnostic['http_status'] = response.status if response is not None else None
-            diagnostic['final_host'] = urlparse(page.url).hostname
+            diagnostic['final_host'] = _safe_host(page.url)
         if response is None or response.status >= 400:
             return 'unknown'
         try:
             page.wait_for_selector(BODY_SELECTOR + ', iframe#cafe_main', timeout=4000)
         except Exception:
             pass
-        frames = [f for f in page.frames if urlparse(f.url).hostname in {
-            'cafe.naver.com', 'ca-fe.naver.com', 'nid.naver.com'}]
+        frames = [f for f in page.frames if urlparse(f.url).hostname in FRAME_HOSTS]
         if diagnostic is not None:
-            diagnostic['frame_hosts'] = sorted({urlparse(f.url).hostname for f in page.frames if urlparse(f.url).hostname})
+            diagnostic['frame_hosts'] = sorted({_safe_host(f.url) for f in page.frames if urlparse(f.url).hostname})
+            diagnostic['target_frame'] = False
+            diagnostic['target_child_frame'] = False
         for frame in frames:
-            if target and not re.search(r'/cafes/' + target[1] + r'/articles/' + target[2] + r'(?:[/?#]|$)', frame.url):
+            if target and not re.search(r'/cafes/' + target[1] + r'/articles/' + target[2] + r'(?:/|$)', urlparse(frame.url).path):
                 continue
             if not target and urlparse(frame.url).path != urlparse(url).path:
                 continue
+            if diagnostic is not None:
+                diagnostic['target_frame'] = True
+                if frame != page.main_frame:
+                    diagnostic['target_child_frame'] = True
             try:
                 frame.wait_for_selector(BODY_SELECTOR, timeout=4000)
             except Exception:
@@ -220,9 +318,6 @@ def page_status(page, url, diagnostic=None):
             for element in frame.query_selector_all(BODY_SELECTOR):
                 if readable(element.inner_text()):
                     return 'body'
-        if diagnostic is not None:
-            diagnostic['article_http_statuses'] = sorted(set(article_responses))
-            diagnostic['article_body_available'] = any(api_bodies)
         if any(api_bodies):
             return 'body'
         # The SPA can show only the cafe menu after its article API returns 401.
@@ -232,7 +327,7 @@ def page_status(page, url, diagnostic=None):
         if 403 in article_responses:
             return 'permission_denied'
         # Only inspect access walls when no article body exists.
-        if 'nidlogin' in urlparse(page.url).path:
+        if urlparse(page.url).hostname == 'nid.naver.com' and 'nidlogin' in urlparse(page.url).path:
             return 'auth_required'
         texts = [frame.inner_text('body')[:12000] for frame in frames]
         if diagnostic is not None:
@@ -248,13 +343,33 @@ def page_status(page, url, diagnostic=None):
             return 'member_required'
     except Exception as error:
         if diagnostic is not None:
-            diagnostic['error_type'] = type(error).__name__
+            diagnostic['error_type'] = _wait_error(error)
     finally:
         page.remove_listener('response', capture)
+        if session is not None:
+            try:
+                session.detach()
+            except Exception:
+                pass
+        if diagnostic is not None:
+            diagnostic['article_http_statuses'] = sorted(set(article_responses))
+            diagnostic['article_body_available'] = any(api_bodies)
     return 'unknown'
 
 
-def access_status(browser, state, urls, checks=None, refreshed_state=None):
+def _can_compare(detail):
+    """Only compare a reached cafe page without a transport failure or denial."""
+    net = detail.get('article_network', {})
+    codes = (net.get('preflight_wire_statuses', []) + net.get('xhr_wire_statuses', [])
+             + detail.get('article_http_statuses', []))
+    return (detail.get('http_status') == 200 and detail.get('final_host') == 'cafe.naver.com'
+            and detail.get('target_frame') and 'error_type' not in detail
+            and net.get('observer') == 'active' and not net.get('other_article_origin')
+            and not net.get('xhr_failure') and not net.get('preflight_failure')
+            and not any(code >= 400 for code in codes))
+
+
+def access_status(browser, state, urls, checks=None, refreshed_state=None, *, compare_unknown=False):
     # Sensitive state stays separate from log-safe diagnostics and is returned only after both probes pass.
     if refreshed_state is not None:
         refreshed_state.clear()
@@ -265,26 +380,38 @@ def access_status(browser, state, urls, checks=None, refreshed_state=None):
     try:
         page = anonymous.new_page()
         details = [{}, {}]
-        gates = [page_status(page, url, diagnostic=detail) for url, detail in zip(urls, details)]
+        gates = [page_status(page, url, diagnostic=detail if checks is not None else None)
+                 for url, detail in zip(urls, details)]
         if checks is not None:
             checks['anonymous'] = gates
             checks['anonymous_details'] = details
     finally:
         anonymous.close()
     # Each probe must independently fail without a cookie; public/removed/unknown posts are insufficient.
-    if any(value not in {'auth_required', 'member_required'} for value in gates):
-        # A protected probe can still diagnose current access when another configured probe is public.
-        # It cannot turn the pair into healthy or authorize a login.
-        if checks is not None and state_status == 'present' and any(
-                gate in {'auth_required', 'member_required'} for gate in gates):
-            context = browser.new_context(storage_state=state)
+    protected = {'auth_required', 'member_required'}
+    if not all(gate in protected for gate in gates):
+        # Read-only comparison never contributes to the verdict, cookie updates or login.
+        if checks is None or state_status != 'present' or 'human_required' in gates:
+            return 'probe_unconfirmed'
+        selected = [i for i, gate in enumerate(gates) if gate in protected or (
+            compare_unknown and refreshed_state is None and gate == 'unknown' and _can_compare(details[i]))]
+        if selected:
             try:
-                page = context.new_page()
-                checks['partial_authenticated'] = {
-                    str(i+1): page_status(page, url) for i, (url, gate) in enumerate(zip(urls, gates))
-                    if gate in {'auth_required', 'member_required'}}
-            finally:
-                context.close()
+                context = browser.new_context(storage_state=state)
+                try:
+                    page = context.new_page()
+                    partial = checks['partial_authenticated'] = {}
+                    diagnostics = checks['partial_authenticated_details'] = {}
+                    for i in selected:
+                        key = str(i + 1)
+                        diagnostics[key] = {}
+                        partial[key] = page_status(page, urls[i], diagnostic=diagnostics[key])
+                        if partial[key] == 'human_required':
+                            break
+                finally:
+                    context.close()
+            except Exception as error:
+                checks['partial_error'] = _wait_error(error)
         return 'probe_unconfirmed'
     if state_status != 'present':
         return 'invalid'
@@ -292,7 +419,8 @@ def access_status(browser, state, urls, checks=None, refreshed_state=None):
     try:
         page = authenticated.new_page()
         details = [{}, {}]
-        results = [page_status(page, url, diagnostic=detail) for url, detail in zip(urls, details)]
+        results = [page_status(page, url, diagnostic=detail if checks is not None else None)
+                   for url, detail in zip(urls, details)]
         if checks is not None:
             checks['authenticated'] = results
             checks['authenticated_details'] = details
