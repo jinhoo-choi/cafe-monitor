@@ -80,6 +80,30 @@ class VerificationRegression(unittest.TestCase):
         module.get_blog_post_list.assert_called_once()
         self.smtp.assert_not_called()
 
+    def test_preflight_denial_keeps_public_sources_and_only_fixed_flags_in_input(self):
+        module = MagicMock()
+        module.CAFES = [{'id':name, 'num_id':num, 'name':name, 'login_required':locked}
+                        for name, num, locked in [('member','100',True), ('public','200',False)]]
+        module.get_post_list.return_value = module.get_blog_post_list.return_value = []
+        report = {'status':'probe_unconfirmed', 'probe_checks':{'block_reason':'article_preflight_403',
+                  'auth_cookie_issue':True, 'anonymous_details':['PRIVATE']}}
+        original = Path.read_text
+        def read(path, *args, **kwargs):
+            if path.name == 'naver_cookie_status.json':
+                return json.dumps(report)
+            return original(path, *args, **kwargs)
+        with patch.object(bot, 'collector', return_value=module), patch.object(Path, 'read_text', read), \
+             patch('playwright.sync_api.sync_playwright'), patch.dict(os.environ, {'GITHUB_RUN_ID':'blocked'}):
+            bot.collect(self.queue)
+        job = self.queue.get('jobs/negative-verification-blocked.json')[0]
+        collection = job['input']['collection']
+        self.assertEqual([r['status'] for r in collection['coverage']], ['cookie_required','ok','ok'])
+        self.assertTrue(collection['article_preflight_denied'])
+        self.assertTrue(collection['auth_cookie_issue'])
+        self.assertNotIn('PRIVATE', json.dumps(job['input']))
+        self.assertEqual(job['input_hash'], queue_module.digest(job['input']))
+        self.smtp.assert_not_called()
+
     def test_one_detail_failure_keeps_later_cafe_and_blog_posts(self):
         module = MagicMock()
         module.CAFES = [{'id':'offline', 'num_id':'100', 'name':'offline', 'login_required':False}]

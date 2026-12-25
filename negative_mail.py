@@ -1,6 +1,7 @@
 """기존 메일 HTML의 순수 렌더러. API·SMTP·이력을 호출하지 않는다."""
 import html
 import negative_app_reviews as apps
+from cookie_auth import PREFLIGHT_NOTICE
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -471,7 +472,11 @@ def _render(job, inputs, posts, selected, deferred, production, executive, trend
     # Queue creation fixes the collection hour even when a follow-up sends later.
     created = job.get('created_at')
     morning = not created or datetime.fromisoformat(created).astimezone(KST).hour == 8
-    if morning and any(row.get('status') == 'cookie_required' for row in coverage):
+    if collection.get('article_preflight_denied'):
+        notices.append(PREFLIGHT_NOTICE)
+        if morning and collection.get('auth_cookie_issue'):
+            notices.append('저장된 쿠키도 별도 확인이 필요합니다.')
+    elif morning and any(row.get('status') == 'cookie_required' for row in coverage):
         notices.append('네이버 로그인 쿠키 확인 필요 — NAVER_COOKIES_JSON 재등록 필요')
     elif morning and collection.get('cookie_expiring'):
         notices.append('네이버 쿠키 7일 내 만료 예정(' + ', '.join(collection['cookie_expiring']) + ') — 재등록 준비')

@@ -443,6 +443,20 @@ class ProductionRegression(unittest.TestCase):
             self.assertIsNone(mail['Cc'])
             self.assertIsNone(mail['Bcc'])
 
+    def test_error_notice_does_not_prescribe_cookie_renewal_for_preflight_denial(self):
+        from email import message_from_string
+        report = {'status':'probe_unconfirmed', 'probe_checks':{
+            'block_reason':'article_preflight_403', 'anonymous_details':['PRIVATE']}}
+        self.server.__enter__.return_value = self.server
+        with patch.object(bot.Path, 'read_text', return_value=json.dumps(report)):
+            bot.notify_error()
+        call = self.server.sendmail.call_args
+        self.assertEqual(call.args[1], [bot.ERROR_EMAIL])
+        body = message_from_string(call.args[2]).get_payload(0).get_payload(decode=True).decode('utf-8')
+        self.assertIn('HTTP 403', body)
+        self.assertNotIn('갱신이 필요', body)
+        self.assertNotIn('PRIVATE', body)
+
     def test_cookie_failure_notice_never_claims_no_negative_and_preserves_recipient(self):
         self.server.__enter__.return_value=self.server
         from email import message_from_string
@@ -959,6 +973,27 @@ class ProductionRegression(unittest.TestCase):
         self.server.login.side_effect=None
         self.assertTrue(bot.consume(self.queue,self.job['job_id']))
         self.assertEqual(self.queue.get(self.queue.path)[0]['status'],'delivery_complete')
+
+    def test_preflight_message_stays_owner_only_and_separates_storage_issue(self):
+        import negative_mail
+        collection = self.job['input']['collection'] = {
+            'coverage':[{'status':'cookie_required'}], 'cookie_auth_status':'probe_unconfirmed',
+            'cookie_auth_verified':False, 'article_preflight_denied':True}
+        for hour, issue in [(8,False), (8,True), (15,True)]:
+            self.job['created_at'] = f'2026-12-25T{hour:02}:00:00+09:00'
+            collection['auth_cookie_issue'] = issue
+            self.rehash()
+            body = common.render(self.job, self.result, production=True)
+            self.assertIn('OPTIONS', body)
+            self.assertIn('HTTP 403', body)
+            self.assertIn('회원 전용 본문 인증 미확인', body)
+            self.assertNotIn('재등록 필요', body)
+            self.assertEqual('저장된 쿠키도 별도 확인' in body, issue and hour == 8)
+            inputs, posts = common.validate(self.job, self.result, allow_production=True)
+            executive = negative_mail.render(self.job, self.result, inputs, posts,
+                                              self.result['groups'], [], production=True, executive=True)
+            self.assertNotIn('OPTIONS', executive)
+        self.smtp.assert_not_called()
 
     def test_group_member_links_and_cookie_warning_in_mail(self):
         self.job,self.result=fixture(2)
