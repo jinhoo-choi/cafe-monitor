@@ -357,6 +357,25 @@ def page_status(page, url, diagnostic=None):
     return 'unknown'
 
 
+PREFLIGHT_BLOCK = 'article_preflight_403'
+PREFLIGHT_NOTICE = ('회원 카페 수집 보류 · 본문 사전 요청(OPTIONS)이 HTTP 403으로 거부됐습니다. '
+                    '쿠키 만료 여부는 이 응답으로 판단할 수 없습니다. 클라우드와 국내 점검 결과를 비교하세요.')
+
+
+def _preflight_denied(detail):
+    # Match the target article only. A late readable response supersedes the wire signal.
+    net = detail.get('article_network', {})
+    return (net.get('observer') == 'active' and 403 in net.get('preflight_wire_statuses', [])
+            and net.get('xhr_failure') == 'preflight_missing_allow_origin'
+            and not detail.get('article_http_statuses'))
+
+
+def preflight_blocked(report):
+    checks = (report or {}).get('probe_checks')
+    return ((report or {}).get('status') == 'probe_unconfirmed' and isinstance(checks, dict)
+            and checks.get('block_reason') == PREFLIGHT_BLOCK)
+
+
 def _can_compare(detail):
     """Only compare a reached cafe page without a transport failure or denial."""
     net = detail.get('article_network', {})
@@ -376,17 +395,29 @@ def access_status(browser, state, urls, checks=None, refreshed_state=None, *, co
     state_status = storage_status(state, diagnostic=checks.setdefault('storage', {}) if checks is not None else None)
     if len(urls) != 2:
         return 'not_configured'
+
+    def preflight_refused(details):
+        if not any(_preflight_denied(detail) for detail in details):
+            return False
+        if checks is not None:
+            checks['block_reason'] = PREFLIGHT_BLOCK
+            checks['auth_cookie_issue'] = state_status != 'present'
+        return True
+
     anonymous = browser.new_context()
     try:
         page = anonymous.new_page()
         details = [{}, {}]
-        gates = [page_status(page, url, diagnostic=detail if checks is not None else None)
+        gates = [page_status(page, url, diagnostic=detail)
                  for url, detail in zip(urls, details)]
         if checks is not None:
             checks['anonymous'] = gates
             checks['anonymous_details'] = details
     finally:
         anonymous.close()
+    # Sidebar login text after a denied preflight cannot authorize a credentialed comparison.
+    if preflight_refused(details):
+        return 'probe_unconfirmed'
     # Each probe must independently fail without a cookie; public/removed/unknown posts are insufficient.
     protected = {'auth_required', 'member_required'}
     if not all(gate in protected for gate in gates):
@@ -406,7 +437,7 @@ def access_status(browser, state, urls, checks=None, refreshed_state=None, *, co
                         key = str(i + 1)
                         diagnostics[key] = {}
                         partial[key] = page_status(page, urls[i], diagnostic=diagnostics[key])
-                        if partial[key] == 'human_required':
+                        if preflight_refused([diagnostics[key]]) or partial[key] == 'human_required':
                             break
                 finally:
                     context.close()
@@ -419,11 +450,14 @@ def access_status(browser, state, urls, checks=None, refreshed_state=None, *, co
     try:
         page = authenticated.new_page()
         details = [{}, {}]
-        results = [page_status(page, url, diagnostic=detail if checks is not None else None)
+        results = [page_status(page, url, diagnostic=detail)
                    for url, detail in zip(urls, details)]
         if checks is not None:
             checks['authenticated'] = results
             checks['authenticated_details'] = details
+        # In particular, do not interpret a blocked authenticated request as a reason to log in.
+        if preflight_refused(details):
+            return 'probe_unconfirmed'
         if results == ['body', 'body'] and refreshed_state is not None:
             fresh = authenticated.storage_state()
             if storage_status(fresh) != 'present':
@@ -446,6 +480,8 @@ def collector_auth(state, report=None):
     """Unknown access preserves existing collection attempts, without claiming verified login."""
     present = storage_status(state) == 'present'
     status = (report or {}).get('status', 'unconfirmed')
+    if preflight_blocked(report):
+        return False, status, False
     if status in {'invalid', 'human_required'} or (report or {}).get('access_status') == 'invalid':
         present = False
     return present, status, present and status in {'healthy', 'renewed'}

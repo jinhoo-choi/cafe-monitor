@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 
 import jsonschema
 import negative_app_reviews as apps
-from cookie_auth import collector_auth
+from cookie_auth import PREFLIGHT_NOTICE, collector_auth, preflight_blocked
 from negative_sources import ALIASES, brand_present, cafe_detail, other_only
 
 from negative_queue import BOT_ID, JOB_ID, POLICY, PREFIX, REPOSITORY, digest, now
@@ -370,6 +370,11 @@ def collect(queue, fixture_id=None, production=False, completed_reviews=None):
                                     'cookie_expiring': cookie_expiring, 'cookie_auth_status': cookie_auth_status,
                                     'cookie_auth_verified': cookie_auth_verified}},
            'receipts': {}, 'paid_ai_calls': 0}
+    if preflight_blocked(cookie_report):
+        # Carry no probe details, URLs, headers or cookie values into the fixed input.
+        job['input']['collection']['article_preflight_denied'] = True
+        if cookie_report['probe_checks'].get('auth_cookie_issue') is True:
+            job['input']['collection']['auth_cookie_issue'] = True
     job['input_hash'] = digest(job['input'])
     # Keep a bounded private copy so a nonessential log write can be repaired later.
     job['collection_log'] = {'log': mask(log_capture.getvalue())[-10000:], 'paid_ai_calls': 0}
@@ -524,7 +529,11 @@ def render(job, result, production=False):
     failures = sum(s['status']!='ok' for s in coverage)
     collection = job['input'].get('collection',{})
     cookie_note = ''
-    if any(s['status']=='cookie_required' for s in coverage):
+    if collection.get('article_preflight_denied'):
+        cookie_note = PREFLIGHT_NOTICE
+        if collection.get('auth_cookie_issue'):
+            cookie_note += ' 저장된 쿠키도 별도 확인이 필요합니다.'
+    elif any(s['status']=='cookie_required' for s in coverage):
         cookie_note = '네이버 로그인 쿠키 확인 필요 — 회원전용 카페 미수집. NAVER_COOKIES_JSON 재등록 필요'
     elif collection.get('cookie_expiring'):
         cookie_note = '네이버 쿠키 7일 내 만료 예정('+', '.join(collection['cookie_expiring'])+') — 재등록 준비'

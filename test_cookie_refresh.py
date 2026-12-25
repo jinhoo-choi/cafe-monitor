@@ -431,6 +431,61 @@ class RunTests(unittest.TestCase):
             for action in (login, queue, secret, smtp, local):
                 action.assert_not_called()
 
+    def test_preflight_403_blocks_cookie_use_then_next_clean_check_recovers(self):
+        def denied(page, url, diagnostic):
+            diagnostic.update(http_status=200, target_frame=True, article_http_statuses=[],
+                              article_wait='timeout', article_network={
+                                  'observer': 'active', 'preflight_observed': True, 'xhr_observed': True,
+                                  'preflight_wire_statuses': [403], 'xhr_failure': 'preflight_missing_allow_origin'})
+            return 'unknown'
+
+        with patch.object(auth, 'page_status', side_effect=denied) as probe, \
+             patch.object(renewal, 'login_once') as login, patch.object(renewal, 'live_queue') as queue, \
+             patch.object(renewal, 'store_secret') as secret, patch.object(renewal, 'owner_notice') as smtp:
+            self.assertEqual(renewal.run('check'), 2)
+            self.assertEqual(probe.call_count, 2)
+            self.assertEqual(self.reporter.call_args.args[0], 'probe_unconfirmed')
+            checks = self.reporter.call_args.kwargs['probe_checks']
+            self.assertEqual(checks['block_reason'], 'article_preflight_403')
+            self.assertFalse(checks['auth_cookie_issue'])
+            self.assertNotIn('FAKE', json.dumps(checks))
+            report = {'status': 'probe_unconfirmed', 'probe_checks': checks}
+            self.assertEqual(auth.collector_auth(STATE, report), (False, 'probe_unconfirmed', False))
+            probe.side_effect = ['auth_required', 'member_required', 'body', 'body']
+            self.assertEqual(renewal.run('check'), 0)
+            self.assertEqual(self.reporter.call_args.args[0], 'healthy')
+            self.assertNotIn('block_reason', self.reporter.call_args.kwargs['probe_checks'])
+            for action in (login, queue, secret, smtp):
+                action.assert_not_called()
+
+    def test_preflight_denial_overrides_login_text_in_either_context(self):
+        for blocked_call in (1, 3):
+            def wall(page, url, diagnostic):
+                if probe.call_count == blocked_call:
+                    diagnostic['article_network'] = {'observer': 'active', 'preflight_wire_statuses': [403],
+                                                     'xhr_failure': 'preflight_missing_allow_origin'}
+                return 'auth_required'
+            with self.subTest(blocked_call=blocked_call), patch.object(auth, 'page_status', side_effect=wall) as probe, \
+                 patch.object(renewal, 'login_once') as login, patch.object(renewal, 'live_queue') as queue:
+                self.assertEqual(renewal.run('auto'), 2)
+                self.assertEqual(probe.call_count, blocked_call + 1)
+                self.assertEqual(self.reporter.call_args.args[0], 'probe_unconfirmed')
+                login.assert_not_called()
+                queue.assert_not_called()
+
+    def test_timeout_alone_and_late_article_response_do_not_confirm_preflight_denial(self):
+        network = {'observer': 'active', 'preflight_wire_statuses': [403],
+                   'xhr_failure': 'preflight_missing_allow_origin'}
+        for status, net in [([], {}), ([], {'observer':'active', 'preflight_wire_statuses':[403]}),
+                            ([401], network), ([403], network)]:
+            def probe(page, url, diagnostic):
+                diagnostic.update(article_wait='timeout', article_network=net, article_http_statuses=status)
+                return 'unknown'
+            checks = {}
+            with patch.object(auth, 'page_status', probe):
+                self.assertEqual(auth.access_status(MagicMock(), STATE, URLS, checks), 'probe_unconfirmed')
+                self.assertNotIn('block_reason', checks)
+
     def test_blocked_or_invalid_control_never_sends_extra_cookie_probe(self):
         for network, state, compare in [
                 ({'preflight_wire_statuses': [403]}, STATE, True),
