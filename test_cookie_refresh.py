@@ -363,7 +363,8 @@ class RunTests(unittest.TestCase):
                 self.assertFalse(self.reporter.call_args.kwargs['secret_updated'])
 
     def test_check_mode_never_captures_or_saves_server_updates(self):
-        def access(browser, state, urls, checks=None, refreshed_state=None):
+        def access(browser, state, urls, checks=None, refreshed_state=None, *, compare_unknown=False):
+            self.assertTrue(compare_unknown)
             self.assertIsNone(refreshed_state)
             return 'healthy'
         with patch.object(renewal, 'access_status', side_effect=access), \
@@ -410,6 +411,58 @@ class RunTests(unittest.TestCase):
                  patch.object(renewal,'owner_notice') as smtp:
                 self.assertEqual(renewal.run(mode), 0)
                 login.assert_not_called(); secret.assert_not_called(); smtp.assert_not_called()
+
+    def test_unknown_controls_with_both_authenticated_bodies_are_diagnostic_only(self):
+        def probe(page, url, diagnostic):
+            diagnostic.update(http_status=200, target_frame=True, final_host='cafe.naver.com',
+                              article_network={'observer': 'active'})
+            return 'unknown' if probe_mock.call_count <= 2 else 'body'
+
+        with patch.object(auth, 'page_status', side_effect=probe) as probe_mock, \
+             patch.object(renewal, 'login_once') as login, patch.object(renewal, 'live_queue') as queue, \
+             patch.object(renewal, 'store_secret') as secret, patch.object(renewal, 'owner_notice') as smtp, \
+             patch.object(renewal, 'write_storage') as local:
+            self.assertEqual(renewal.run('check'), 2)
+            self.assertEqual(self.reporter.call_args.args[0], 'probe_unconfirmed')
+            checks = self.reporter.call_args.kwargs['probe_checks']
+            self.assertEqual(checks['partial_authenticated'], {'1': 'body', '2': 'body'})
+            self.assertNotIn('authenticated', checks)
+            self.assertNotIn('FAKE', json.dumps(checks))
+            for action in (login, queue, secret, smtp, local):
+                action.assert_not_called()
+
+    def test_blocked_or_invalid_control_never_sends_extra_cookie_probe(self):
+        for network, state, compare in [
+                ({'preflight_wire_statuses': [403]}, STATE, True),
+                ({'xhr_failure': 'preflight_missing_allow_origin'}, STATE, True),
+                ({'xhr_wire_statuses': [429]}, STATE, True),
+                ({'other_article_origin': True}, STATE, True),
+                ({}, {}, True), ({}, STATE, False)]:
+            def unknown(page, url, diagnostic):
+                diagnostic.update(http_status=200, target_frame=True, final_host='cafe.naver.com',
+                                  article_network={'observer': 'active', **network})
+                return 'unknown'
+            browser = MagicMock()
+            with self.subTest(network=network, compare=compare), patch.object(auth, 'page_status', unknown):
+                self.assertEqual(auth.access_status(browser, state, URLS, checks={}, compare_unknown=compare),
+                                 'probe_unconfirmed')
+                browser.new_context.assert_called_once_with()
+
+    def test_partial_browser_error_does_not_hide_the_anonymous_verdict(self):
+        browser, checks = MagicMock(), {}
+        browser.new_context.side_effect = [MagicMock(), RuntimeError('PRIVATE')]
+        with patch.object(auth, 'page_status', side_effect=['auth_required', 'body']):
+            self.assertEqual(auth.access_status(browser, STATE, URLS, checks=checks, compare_unknown=True),
+                             'probe_unconfirmed')
+        self.assertEqual(checks['partial_error'], 'error')
+        self.assertNotIn('PRIVATE', str(checks))
+
+    def test_challenge_stops_partial_comparison(self):
+        browser = MagicMock()
+        with patch.object(auth, 'page_status', side_effect=['auth_required', 'human_required']):
+            self.assertEqual(auth.access_status(browser, STATE, URLS, checks={}, compare_unknown=True),
+                             'probe_unconfirmed')
+            browser.new_context.assert_called_once_with()
 
     def test_check_invalid_cookie_does_not_login_or_write_private_state(self):
         with patch.object(renewal,'access_status',return_value='invalid'), \

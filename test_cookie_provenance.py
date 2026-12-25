@@ -206,3 +206,92 @@ class ProbeProvenance(unittest.TestCase):
         page.frames = [frame]
         self.assertEqual(cookie_auth.page_status(page,page.url),'body')
 
+
+
+class NetworkDiagnostics(unittest.TestCase):
+    api = 'https://article.cafe.naver.com/gw/v4/cafes/100/articles/101?token=PRIVATE'
+
+    def setUp(self):
+        self.page = MagicMock()
+        self.page.url = 'https://cafe.naver.com/f-e/cafes/100/articles/101'
+        self.page.goto.return_value.status = 200
+        self.page.frames = []
+        self.session = self.page.context.new_cdp_session.return_value
+        self.events = {}
+        self.session.on.side_effect = self.events.__setitem__
+        self.detail = {}
+        self.page.expect_response.return_value.__exit__.side_effect = TimeoutError('PRIVATE')
+
+    def request(self, key, method, url):
+        self.events['Network.requestWillBeSent']({
+            'requestId': key, 'type': 'Other' if method == 'OPTIONS' else 'XHR',
+            'request': {'method': method, 'url': url, 'headers': {'Cookie': 'PRIVATE'}}})
+
+    def wire(self, key, code):
+        self.events['Network.responseReceivedExtraInfo']({
+            'requestId': key, 'statusCode': code, 'headers': {'Set-Cookie': 'PRIVATE'}})
+
+    def check_unknown(self):
+        self.assertEqual(cookie_auth.page_status(self.page, self.page.url, self.detail), 'unknown')
+        self.assertNotIn('PRIVATE', str(self.detail))
+        self.assertNotIn('articles/', str(self.detail))
+        self.assertEqual(self.detail['article_http_statuses'], [])
+        self.page.remove_listener.assert_called_once()
+        return self.detail['article_network']
+
+    def test_preflight_rejection_is_not_an_article_status_or_a_login_wall(self):
+        def failure():
+            self.request('get', 'GET', self.api)
+            self.request('options', 'OPTIONS', self.api)
+            self.wire('options', 403)
+            self.events['Network.loadingFailed']({
+                'requestId': 'get', 'errorText': 'PRIVATE',
+                'corsErrorStatus': {'corsError': 'PreflightMissingAllowOriginHeader', 'failedParameter': 'PRIVATE'}})
+            raise TimeoutError('PRIVATE')
+        self.page.expect_response.return_value.__exit__.side_effect = lambda *args: failure()
+        frame = MagicMock()
+        frame.url = self.page.url.replace('/f-e/', '/ca-fe/')
+        frame.inner_text.return_value = '로그인 가입 멤버 인증'
+        self.page.frames = [frame]
+        net = self.check_unknown()
+        self.assertEqual(net['preflight_wire_statuses'], [403])
+        self.assertEqual(net['xhr_failure'], 'preflight_missing_allow_origin')
+        self.assertEqual(self.detail['article_wait'], 'timeout')
+        self.assertTrue(self.detail['target_frame'])
+        self.assertTrue(self.detail['target_child_frame'])
+        self.assertEqual(self.detail['http_status'], 200)
+        self.session.detach.assert_called_once()
+
+    def test_wire_only_401_mismatched_target_and_redirect_never_prove_restriction(self):
+        def trace(*args):
+            self.request('a', 'GET', self.api.replace('101', '999'))
+            self.wire('a', 403)
+            self.request('b', 'GET', self.api)
+            self.request('b', 'GET', self.api.replace('article.cafe.naver.com', 'PRIVATE.invalid'))
+            self.wire('b', 403)
+            self.request('c', 'GET', self.api)
+            self.wire('c', 401)
+            raise TimeoutError('PRIVATE')
+        self.page.expect_response.return_value.__exit__.side_effect = trace
+        net = self.check_unknown()
+        self.assertEqual(net['xhr_wire_statuses'], [401])
+        self.assertTrue(net['other_article_origin'])
+        self.assertTrue(net['other_article_path'])
+
+    def test_navigation_timeout_is_distinct_and_detaches(self):
+        self.page.goto.side_effect = TimeoutError('PRIVATE')
+        self.page.expect_response.return_value.__exit__.side_effect = None
+        self.page.expect_response.return_value.__exit__.return_value = False
+        self.check_unknown()
+        self.assertEqual(self.detail['navigation'], 'timeout')
+        self.assertNotIn('article_wait', self.detail)
+        self.session.detach.assert_called_once()
+
+    def test_unavailable_observer_and_foreign_frame_are_redacted(self):
+        self.page.context.new_cdp_session.side_effect = RuntimeError('PRIVATE')
+        frame = MagicMock()
+        frame.url = 'https://PRIVATE.invalid/f-e/cafes/100/articles/101'
+        self.page.frames = [frame]
+        self.assertEqual(self.check_unknown(), {'observer': 'unavailable'})
+        self.assertEqual(self.detail['frame_hosts'], ['other'])
+        self.assertFalse(self.detail['target_frame'])
