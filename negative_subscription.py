@@ -24,6 +24,7 @@ from negative_queue import BOT_ID, JOB_ID, POLICY, PREFIX, REPOSITORY, Queue, di
 import negative_verification as common
 from cookie_auth import PREFLIGHT_NOTICE, preflight_blocked
 import negative_app_reviews as apps
+import negative_notice as notice
 
 CONFIG_PATH = 'negative_subscription_config.json'
 LOCKED = {'sending', 'uncertain', 'delivery_complete'}
@@ -299,10 +300,17 @@ def consume_checked(queue, job_id):
     executive_body = None
     owner_body = body
     low_score_body = None
+    update = None
     if broadcast:
         from negative_mail import render as render_mail
+        update_html = ''
+        if any(a.casefold() not in {OWNER_EMAIL.casefold(), ERROR_EMAIL.casefold()} for a in targets):
+            try:
+                update, update_html, update_sha = notice.prepare(queue)
+            except Exception:
+                print('임원 업데이트 생략')
         executive_body = render_mail(job,result,inputs,posts,broadcast,deferred,
-                                     production=True,executive=True)
+                                     production=True,executive=True,update_html=update_html)
         owner_body = render_mail(job,result,inputs,posts,broadcast,deferred,production=True)
         if low_score:
             low_score_body = render_mail(job,result,inputs,posts,low_score,deferred,production=True)
@@ -319,7 +327,7 @@ def consume_checked(queue, job_id):
     expected = {**retained_history(state),**{identifier:stamp for identifier in processed}}
     expected_hash = hashlib.sha256(history_bytes(expected)).hexdigest()
     artifacts = auxiliary_payloads(job, result, {'html':body,'executive_html':executive_body,
-        'low_score_html':low_score_body,'paid_ai_calls':0})
+        'low_score_html':low_score_body,'paid_ai_calls':0}, update=update)
     server = None
     current = None
     smtp_observations = {}
@@ -340,6 +348,9 @@ def consume_checked(queue, job_id):
             raise RuntimeError('발송 직전 운영 이력 변경')
         keys = [hashlib.sha256(a.encode()).hexdigest() for a in targets]
         def reserved(row):
+            # Keep the validated snapshot for deterministic post-ACK preview repair.
+            if update:
+                row['executive_update'] = update
             row['app_signals'] = apps.signals(inputs, posts, processed)
             row.update(status='sending',sending_at=now().isoformat(),receipts={key:'planned' for key in keys},
                        recipient_fingerprint=digest(keys),processed_ids=processed,seen_before_hash=state_hash,
@@ -425,6 +436,11 @@ def consume_checked(queue, job_id):
         if server:
             try: server.close()
             except Exception: pass
+    if update:
+        try:
+            notice.publish_consumption(update, update_sha)
+        except Exception:
+            print('임원 업데이트 상태 동기화 생략')
     try:
         stage = 'history_before_write'
         if common.seen_snapshot()[1] != state_hash:
@@ -442,19 +458,20 @@ def consume_checked(queue, job_id):
     return True
 
 
-def auxiliary_payloads(job, result, preview=None):
+def auxiliary_payloads(job, result, preview=None, *, update=None):
     """Rebuild optional artifacts from immutable input/result and the saved render time."""
     inputs = {p['post_id']: p for p in job['input']['items']}
     posts = {p['post_id']: p for p in result['posts']}
     selected, deferred = common.selected_groups(result)
     if preview is None:
+        update = notice.validate(job.get('executive_update'))
         from negative_mail import render as render_mail
         broadcast = common.broadcast_groups(result, selected, job)
         broadcast_ids = {g['group_id'] for g in broadcast}
         low_score = [g for g in selected if g['group_id'] not in broadcast_ids]
         preview = {'html': render_mail(job, result, inputs, posts, selected, deferred, production=True),
                    'executive_html': render_mail(job, result, inputs, posts, broadcast, deferred,
-                        production=True, executive=True) if broadcast else None,
+                        production=True, executive=True, update_html=notice.banner(update)) if broadcast else None,
                    'low_score_html': render_mail(job, result, inputs, posts, low_score, deferred,
                         production=True) if broadcast and low_score else None,
                    'paid_ai_calls': 0}
@@ -465,6 +482,12 @@ def auxiliary_payloads(job, result, preview=None):
             'member_post_ids': [p for g in deferred for p in g['member_post_ids']]},
         'reviews/'+job_id+'.json': {'post_ids': [p['post_id'] for p in posts.values()
             if p['verdict'] == 'needs_review'], 'retry_next_collection': True}}
+    # Only repair_auxiliary writes these, behind the existing all-accepted guard.
+    if update:
+        try:
+            payloads[notice.receipt_path(update)] = {**update, 'consumed': True}
+        except Exception:
+            print('임원 업데이트 보조 기록 생략')
     if 'collection_log' in job:
         payloads['collection-logs/'+job_id+'.json'] = job['collection_log']
     return payloads

@@ -161,7 +161,7 @@ def build_card(post, idx, total):
     <!--[if true]></td></tr></table><![endif]-->"""
 
 
-def render_email(alert_posts, crawled_count, keyword_count, unresolved_posts=None, now_kst=None, notice_html="", test_badge="", review_label="본문 미수집", review_note="", references=None):
+def render_email(alert_posts, crawled_count, keyword_count, unresolved_posts=None, now_kst=None, notice_html="", test_badge="", review_label="본문 미수집", review_note="", references=None, update_html=""):
     unresolved_posts = unresolved_posts or []
     total    = len(alert_posts)
     banner_color, _ = severity_colors(max((p["score"] for p in alert_posts), default=1))
@@ -251,7 +251,7 @@ def render_email(alert_posts, crawled_count, keyword_count, unresolved_posts=Non
   <tr><td align="center" style="padding:32px 16px;">
     <table width="600" cellpadding="0" cellspacing="0" border="0"
            style="max-width:600px;width:100%;background:#fff;border:1px solid #d5d9e0;">
-      <tr>
+      {update_html}<tr>
         <td style="background:{banner_color};padding:20px 28px;">
           <p style="margin:0 0 6px 0;font-size:10px;font-weight:bold;
                     color:#fff;letter-spacing:0.8px;">{test_badge}{banner_badge}</p>
@@ -423,14 +423,14 @@ def _status_email(crawled_count, keyword_count, notices, instant, test):
 </table></td></tr></table></body></html>'''
 
 
-def render(job, result, inputs, posts, selected, deferred, production=False, executive=False):
+def render(job, result, inputs, posts, selected, deferred, production=False, executive=False, update_html=""):
     if executive:
         from negative_verification import broadcast_groups
         selected = broadcast_groups(result, selected, job)
     collection = job['input'].get('collection', {})
     trends = apps.Trends(job, result)
     header = _source_header(collection, inputs, posts, selected, executive, trends)
-    body = _render(job, inputs, posts, selected, deferred, production, executive, trends)
+    body = _render(job, inputs, posts, selected, deferred, production, executive, trends, update_html)
     return body.replace('<!--source-breakdown-->', header, 1)
 
 
@@ -457,7 +457,7 @@ def _source_header(collection, inputs, posts, selected, executive, trends):
     return header
 
 
-def _render(job, inputs, posts, selected, deferred, production, executive, trends):
+def _render(job, inputs, posts, selected, deferred, production, executive, trends, update_html):
     collection = job['input'].get('collection', {})
     coverage = collection.get('coverage', [])
     crawled_count = sum(row.get('listed', 0) for row in coverage) if coverage else len(inputs)
@@ -507,7 +507,8 @@ def _render(job, inputs, posts, selected, deferred, production, executive, trend
     if executive:
         if not alerts:
             raise ValueError('임원용 메일에는 확인된 부정 이슈가 필요합니다.')
-        return render_email(alerts, crawled_count, keyword_count, now_kst=instant)
+        return render_email(alerts, crawled_count, keyword_count, now_kst=instant,
+                            update_html=update_html if production else "")
     if not alerts and not reviews and not references:
         return _status_email(crawled_count, keyword_count, ' '.join(notices), instant, not production)
     missing = sum(source.get('body_status') != 'collected' for source in urgent)
