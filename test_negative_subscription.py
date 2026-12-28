@@ -278,6 +278,8 @@ class ProductionRegression(unittest.TestCase):
         self.job,self.result=fixture(2)
         self.job.update(mode='production',self_test=False)
         self.job['input']['seen_hash']=common.seen_snapshot()[1]
+        self.notice_path.write_text(json.dumps(ExecutiveNoticeRegression.seed))
+        self.stack.enter_context(patch.dict(os.environ, {'GITHUB_OUTPUT': str(Path(self.tmp)/'outputs')}))
         for i,source in enumerate(self.job['input']['items']):
             source.update(dataset='live',title='한국투자증권 경계 사례 '+str(i))
         self.result['posts'][0].update(score=1,urgency='high')
@@ -292,6 +294,7 @@ class ProductionRegression(unittest.TestCase):
             owner=call.args[1]==[bot.ERROR_EMAIL]
             self.assertEqual('경계 사례 0' in body,owner)
             self.assertEqual('경계 사례 1' in body,not owner)
+            self.assertEqual('시스템 업데이트' in body, not owner)
         self.remote_history=self.path.read_bytes()
         bot.ack(self.queue,self.job['job_id'])
         self.assertEqual(len(self.queue.get(self.queue.path)[0]['processed_ids']),2)
@@ -648,6 +651,8 @@ class ProductionRegression(unittest.TestCase):
         self.addCleanup(self.stack.close)
         self.stack.enter_context(redirect_stdout(StringIO()))
         self.tmp=self.stack.enter_context(tempfile.TemporaryDirectory())
+        self.notice_path = Path(self.tmp) / 'executive_update_notice.json'
+        self.stack.enter_context(patch.object(bot.notice, 'PATH', self.notice_path))
         self.path=Path(self.tmp)/'seen.json'
         self.path.write_text('{}\n')
         self.stack.enter_context(patch.dict(os.environ,{'NEGATIVE_SEEN_PATH':str(self.path),
@@ -1419,9 +1424,207 @@ class RecoveryEvidenceRegression(unittest.TestCase):
         e=next(v for p,v in self.queue.files.items() if p.startswith('failures/'))
         self.assertEqual(e['stage'],'preflight_or_render')
 
+
+
+
+
+
+class ExecutiveNoticeRegression(unittest.TestCase):
+    rehash = ProductionRegression.rehash
+    reload_queue = ProductionRegression.reload_queue
+    seed = {'enabled': True, 'date': '12/28', 'category': '탐지 범위',
+            'summary': '투자·증권 공개 카페 12곳 추가 및 앱 리뷰 수집 연동', 'consumed': False}
+
+    def setUp(self):
+        ProductionRegression.setUp(self)
+        self.notice_path.write_text(json.dumps(self.seed, ensure_ascii=False))
+        self.output = Path(self.tmp) / 'outputs'
+        self.stack.enter_context(patch.dict(os.environ, {'GITHUB_OUTPUT': str(self.output)}))
+        self.receipt = bot.notice.receipt_path(self.seed)
+
+    def bodies(self):
+        return {c.args[1][0]: bot.message_from_string(c.args[2]).get_payload(0)
+                .get_payload(decode=True).decode() for c in self.server.sendmail.call_args_list}
+
+    def assert_omitted(self):
+        self.assertTrue(self.bodies())
+        for body in self.bodies().values():
+            self.assertNotIn('시스템 업데이트', body)
+        self.assertFalse(self.output.exists())
+        self.assertNotIn(self.receipt, self.queue.files)
+        self.assertNotIn('executive_update', self.queue.files[self.queue.path])
+
+    def test_fixed_banner_and_escape(self):
+        import html
+        notice = bot.notice
+        with patch.object(html, 'escape', wraps=html.escape) as escape:
+            row = notice.banner(self.seed)
+        self.assertEqual(escape.call_args_list, [call(self.seed['summary']), call('12/28')])
+        for style in ('background:#F3F6FB', 'border-left:4px solid #2563EB', 'border-radius:6px',
+                      'padding:11px 14px', 'margin-bottom:16px', 'color:#1E293B', 'color:#64748B',
+                      '<strong style="color:#1D4ED8;">시스템 업데이트</strong>'):
+            self.assertIn(style, row)
+        self.assertIn(self.seed['summary'], row)
+        self.assertIn('(12/28)', row)
+        self.assertNotIn(self.seed['category'], row)
+        for category in ('탐지 범위', '탐지 정확도', '알림 체계', '운영 안정성', '수집 채널'):
+            self.assertEqual(notice.banner(dict(self.seed, category=category)), row)
+        for summary in ('가', '가'*45, '  6곳 → 18곳  ', '알림·탐지, 확대 (12/28).', '1401곳'):
+            self.assertIn(summary.strip(), notice.banner(dict(self.seed, summary=summary)))
+
+    def test_reject_internal_terms_symbols_and_line_breaks(self):
+        terms = ('PR API CI HTTP CORS SMTP JSON GitHub Codex gw/v4 likeusstock '
+                 '401 403 404 429 500 502 503 크롤링 정규식 파싱 배포 머지 브랜치 커밋 워크플로 '
+                 '스크립트 로그 디버깅 예외 쿠키 세션 캐시 인덱스 서버 클라우드 파이프라인 엔드포인트 '
+                 '응답코드 타임아웃 리팩터링 테스트 유닛 헤더 프리플라이트 재로그인 코드 버그 패치 '
+                 '수정사항 오류코드 상태코드 쿼리 토큰 스토리지 백엔드 프론트').split()
+        for token in terms + list('#_`{}<>😃&') + ['://', '\n', '\r', '\t', '\u200b']:
+            with self.subTest(token=token):
+                self.assertEqual(bot.notice.banner(dict(self.seed, summary='탐지 '+token+' 확대')), '')
+        for summary in ('', '  ', '가'*46, '탐지\n', '\t탐지', '탐지\r', '오류(403)'):
+            self.assertEqual(bot.notice.banner(dict(self.seed, summary=summary)), '')
+
+    def test_exact_schema(self):
+        for key in self.seed:
+            partial = self.seed.copy()
+            del partial[key]
+            self.assertEqual(bot.notice.banner(partial), '')
+        for change in ({'style': '변경'}, {'enabled': 1}, {'consumed': 0}, {'enabled': False},
+                       {'consumed': True}, {'category': '기타'}, {'category': []}, {'date': 1228},
+                       {'date': '1/28'}, {'date': '12/28\n'}, {'summary': None}):
+            self.assertEqual(bot.notice.banner({**self.seed, **change}), '')
+
+    def test_missing_invalid_or_failed_render_still_delivers(self):
+        for data in (None, '{', '[]', '{"enabled":false,' + json.dumps(self.seed)[1:],
+                     json.dumps(dict(self.seed, summary='API')), json.dumps(self.seed)):
+            with self.subTest(data=data):
+                self.path.write_text('{}\n')
+                self.reload_queue()
+                self.server.sendmail.reset_mock()
+                if data is None:
+                    self.notice_path.unlink()
+                else:
+                    self.notice_path.write_text(data)
+                with patch.object(bot.notice, 'banner', side_effect=RuntimeError('render failed')) as render:
+                    self.assertTrue(bot.consume(self.queue, self.job['job_id']))
+                self.assertEqual(render.called, data == json.dumps(self.seed))
+                self.assertEqual(self.server.sendmail.call_count, 3)
+                self.assertIn('주문 오류 불편', self.bodies()['ops@example.invalid'])
+                self.assert_omitted()
+
+    def test_owner_only_and_status_rounds_leave_seed_pending(self):
+        for verdict, score in (('negative', 1), ('non_negative', 0), ('needs_review', None)):
+            with self.subTest(verdict=verdict):
+                self.path.write_text('{}\n')
+                self.server.sendmail.reset_mock()
+                post = self.result['posts'][0]
+                post.update(verdict=verdict, score=score)
+                if verdict != 'negative':
+                    post.update(category='neutral_other', urgency='watch')
+                    self.result['groups'] = []
+                if verdict == 'needs_review':
+                    post.update(category='unresolved', evidence_quotes=[])
+                    self.job['input']['items'][0]['body_status'] = 'missing'
+                self.rehash()
+                self.reload_queue()
+                self.assertTrue(bot.consume(self.queue, self.job['job_id']))
+                bot.repair_auxiliary(self.queue, self.job['job_id'])
+                self.assertEqual(list(self.bodies()), [bot.ERROR_EMAIL])
+                self.assert_omitted()
+        self.assertEqual(json.loads(self.notice_path.read_text()), self.seed)
+
+    def test_all_accepted_once_then_skip_even_with_stale_checkout(self):
+        import base64
+        import subprocess
+        job_id = self.job['job_id']
+        blob = subprocess.check_output(['git', 'hash-object', str(self.notice_path)], text=True).strip()
+        def accepting(*args):
+            self.assertFalse(self.output.exists())
+            self.assertNotIn(self.receipt, self.queue.files)
+            return {}
+        self.server.sendmail.side_effect = accepting
+        self.assertTrue(bot.consume(self.queue, job_id))
+        self.server.sendmail.side_effect = None
+        outputs = dict(row.split('=', 1) for row in self.output.read_text().splitlines())
+        self.assertEqual(outputs['notice_sha'], blob)
+        consumed = dict(self.seed, consumed=True)
+        self.assertEqual(json.loads(base64.b64decode(outputs['notice_content'])), consumed)
+        bodies = self.bodies()
+        self.assertNotIn('시스템 업데이트', bodies[bot.OWNER_EMAIL])
+        for address in ('ops@example.invalid', 'cc@example.invalid'):
+            body = bodies[address]
+            self.assertEqual(body.count('시스템 업데이트'), 1)
+            self.assertLess(body.index('시스템 업데이트'), body.index('AI 부정여론 탐지'))
+            self.assertIn('최진후 차장', body)
+        self.remote_history = self.path.read_bytes()
+        bot.ack(self.queue, job_id)
+        self.notice_path.write_text(json.dumps(consumed))
+        bot.repair_pending(self.queue, job_id)
+        self.assertEqual(self.queue.files[self.receipt], consumed)
+        self.assertEqual(self.queue.files['previews/'+job_id+'.json']['executive_html'],
+                         bodies['ops@example.invalid'])
+        self.assertEqual(self.queue.files[self.queue.path]['auxiliary_pending'], {})
+        self.assertTrue(self.queue.files[self.queue.path]['history_ack'])
+        # Next independent round uses different input and the original checkout.
+        self.notice_path.write_text(json.dumps(self.seed))
+        self.output.unlink()
+        self.server.sendmail.reset_mock()
+        self.job['job_id'] = self.result['job_id'] = 'negative-next'
+        self.job['input']['seen_hash'] = common.seen_snapshot()[1]
+        self.job['input']['items'][0]['post_id'] = self.result['posts'][0]['post_id'] = 'blog:offline1'
+        self.result['groups'][0].update(member_post_ids=['blog:offline1'], representative_post_id='blog:offline1')
+        self.queue.path = 'jobs/negative-next.json'
+        self.rehash()
+        self.reload_queue()
+        self.assertTrue(bot.consume(self.queue, 'negative-next'))
+        self.assertEqual(self.server.sendmail.call_count, 3)
+        self.assertNotIn('시스템 업데이트', self.bodies()['ops@example.invalid'])
+        self.assertFalse(self.output.exists())
+
+    def test_partial_refusal_does_not_consume(self):
+        self.server.sendmail.side_effect = [{}, {}, smtplib.SMTPRecipientsRefused(
+            {'cc@example.invalid': (550, b'no')})]
+        with self.assertRaisesRegex(RuntimeError, 'SMTP 거부'):
+            bot.consume(self.queue, self.job['job_id'])
+        bot.repair_auxiliary(self.queue, self.job['job_id'])
+        self.assertEqual(self.queue.files[self.queue.path]['status'], 'uncertain')
+        self.assertFalse(self.output.exists())
+        self.assertNotIn(self.receipt, self.queue.files)
+
+    def test_unknown_notice_receipt_skips_only_banner(self):
+        get = self.queue.get
+        def read(path):
+            if path == self.receipt:
+                raise TimeoutError('optional receipt unavailable')
+            return get(path)
+        with patch.object(self.queue, 'get', side_effect=read):
+            self.assertTrue(bot.consume(self.queue, self.job['job_id']))
+        self.assert_omitted()
+        self.assertEqual(self.server.sendmail.call_count, 3)
+
+    def test_workflow_sync_is_optional_and_uses_only_the_sent_blob(self):
+        import yaml
+        workflow = yaml.safe_load(Path('.github/workflows/negative_subscription_consume.yml').read_text())
+        steps = workflow['jobs']['consume']['steps']
+        sync = next(s for s in steps if 'executive_update_notice.json' in s.get('run', ''))
+        ack = next(s for s in steps if 'negative_subscription.py ack ' in s.get('run', ''))
+        self.assertGreater(steps.index(sync), steps.index(ack))
+        self.assertTrue(sync['continue-on-error'])
+        self.assertEqual(sync['timeout-minutes'], 1)
+        self.assertIn("steps.consume.outputs.notice_sha != ''", sync['if'])
+        self.assertIn("steps.consume.outputs.notice_content != ''", sync['if'])
+        self.assertIn('-f sha="$NOTICE_SHA"', sync['run'])
+        self.assertNotIn('GMAIL_APP_PW', sync['env'])
+
+    def test_output_failure_preserves_history_ack_and_notice_receipt(self):
+        with patch.object(bot.notice, 'publish_consumption', side_effect=OSError('output failed')):
+            self.assertTrue(bot.consume(self.queue, self.job['job_id']))
+        self.remote_history = self.path.read_bytes()
+        bot.ack(self.queue, self.job['job_id'])
+        bot.repair_pending(self.queue, self.job['job_id'])
+        self.assertTrue(self.queue.files[self.receipt]['consumed'])
+        self.assertTrue(self.queue.files[self.queue.path]['history_ack'])
+        self.assertEqual(self.server.sendmail.call_count, 3)
+
+
 if __name__=='__main__':unittest.main()
-
-
-
-
-

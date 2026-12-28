@@ -59,6 +59,18 @@ jobs:
           NEGATIVE_QUEUE_TOKEN: ${{ secrets.NEGATIVE_QUEUE_TOKEN }}
           NEGATIVE_JOB_ID: ${{ steps.consume.outputs.job_id }}
         run: python negative_subscription.py repair-aux "$NEGATIVE_JOB_ID"
+      - name: 전체 접수된 업데이트만 소비 — 발송 시점 파일과 일치할 때만 반영
+        if: always() && steps.consume.outputs.notice_sha != '' && steps.consume.outputs.notice_content != ''
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTICE_SHA: ${{ steps.consume.outputs.notice_sha }}
+          NOTICE_CONTENT: ${{ steps.consume.outputs.notice_content }}
+        run: |
+          gh api --silent --method PUT "repos/$GITHUB_REPOSITORY/contents/executive_update_notice.json" \
+            -f branch=main -f sha="$NOTICE_SHA" -f content="$NOTICE_CONTENT" \
+            -f message='chore: consume executive update notice [skip ci]'
       - name: 오류 본인 알림 — 접수 메일 재발송 없음
         if: failure()
         env:
