@@ -9,7 +9,7 @@ from pathlib import Path
 import smtplib
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from negative_queue import digest, now
 import negative_subscription as bot
@@ -18,6 +18,69 @@ from test_negative_verification import fixture, MemoryQueue
 
 
 class ProductionRegression(unittest.TestCase):
+    def test_partial_public_401_holds_only_denied_post_and_keeps_delivery(self):
+        cafe = next(c for c in common.collector().CAFES if c['id'] == 'stocktraining')
+        cid = cafe['num_id']
+        module = MagicMock()
+        module.CAFES = [cafe]
+        sample = self.job['input']['items'][0]
+        module.get_post_list.return_value = [
+            {'post_id':str(pid), 'title':title, 'url':f'https://cafe.naver.com/f-e/cafes/{cid}/articles/{pid}'}
+            for pid, title in [(101, '한투 가입인사'), (102, sample['title'])]]
+        module.get_blog_post_list.return_value = []
+        denied = MagicMock(status_code=401)
+        denied.json.return_value = {'result': {'errorCode':'0004', 'reason':'로그인하지 않았습니다.'}}
+        ok = MagicMock(status_code=200)
+        article = dict(id=102, subject=sample['title'], isReadable=True, isOpen=True, isBlind=False,
+                       writeDate=int((now()-timedelta(minutes=3)).timestamp()*1000),
+                       contentHtml='<p>'+sample['body_excerpt']+'</p>')
+        ok.json.return_value = {'result': dict(cafeId=int(cid), articleId=102, article=article)}
+        with patch.object(common, 'collector', return_value=module), \
+             patch.object(common, 'collector_auth', return_value=(False, 'absent', False)), \
+             patch.object(common.apps, 'collect', return_value=[]), \
+             patch('playwright.sync_api.sync_playwright'), \
+             patch('negative_sources.requests.get', side_effect=[denied, ok]) as get, \
+             patch.dict(os.environ, {'GITHUB_RUN_ID':'123456789'}):
+            common.collect(self.queue, production=True)
+        self.assertEqual(get.call_args_list, [
+            call(f'https://article.cafe.naver.com/gw/v4/cafes/{cid}/articles/{pid}',
+                 timeout=(3, 6), allow_redirects=False) for pid in (101, 102)])
+        page = module.get_post_list.call_args.args[0]
+        page.wait_for_timeout.assert_called_once_with(1000)
+        module.get_post_detail.assert_not_called()
+        job_id = 'negative-production-123456789'
+        job = self.queue.get('jobs/'+job_id+'.json')[0]
+        collection = job['input']['collection']
+        record = collection['coverage'][0]
+        self.assertEqual(record['status'], 'ok')
+        self.assertEqual(record['public_unavailable'], {'http_401':1})
+        self.assertEqual(record['public_recovered'], 1)
+        self.assertNotIn('auth_cookie_issue', collection)
+        self.assertEqual([p['body_status'] for p in job['input']['items']], ['missing', 'collected'])
+
+        held, valid = 'stocktraining:101', 'stocktraining:102'
+        _, result = fixture(2)
+        result.update(job_id=job_id, input_hash=job['input_hash'])
+        result['posts'][0]['post_id'] = held
+        result['posts'][1]['post_id'] = valid
+        for group, pid in zip(result['groups'], (held, valid)):
+            group.update(member_post_ids=[pid], representative_post_id=pid)
+        with self.assertRaisesRegex(ValueError, '본문 미확보'):
+            common.validate(job, result, allow_production=True)
+        result['posts'][0].update(verdict='needs_review', score=None, category='unresolved',
+            reason='가입인사 본문 열람 제한', urgency='watch', evidence_quotes=[],
+            company_attribution='ambiguous', claim_status='unverified',
+            summary='가입인사 글의 본문을 확인할 수 없습니다. 제목만으로 회사 관련 불만을 판단하기 어렵습니다.',
+            internal_action='본문 공개 여부를 확인한다. 다음 수집에서 본문을 확보하면 다시 검토한다.',
+            reply_draft='내용을 좀 더 알려 주시면 좋겠습니다.')
+        result['groups'] = result['groups'][1:]
+        self.queue.put('results/'+job_id+'.json', result)
+        self.assertTrue(bot.consume(self.queue, job_id))
+        self.assertEqual(self.server.sendmail.call_count, 3)
+        self.assertEqual(set(json.loads(self.path.read_text())), {valid})
+        bot.repair_auxiliary(self.queue, job_id)
+        self.assertEqual(self.queue.get('reviews/'+job_id+'.json')[0]['post_ids'], [held])
+
     def test_optional_followup_never_rewrites_legacy_or_active_rounds(self):
         for status in ('pending','sending','uncertain','delivery_complete','completed'):
             with self.subTest(status=status):

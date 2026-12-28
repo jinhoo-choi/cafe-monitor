@@ -3,7 +3,7 @@
   "status": "production_ready",
   "goal": "기존 카페·블로그 수집과 SMTP를 유지하고 감성 판정·이슈 묶음·다발 답변의 유료 LLM API 호출을 모두 구독 분석으로 대체한다.",
   "collection": {
-    "cafes": 14,
+    "cafes": 24,
     "sources": [
       "naver_cafe",
       "naver_blog",

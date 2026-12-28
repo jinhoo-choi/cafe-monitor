@@ -193,7 +193,7 @@ def main(*, stage_only=False):
                 target.update({row["sourceId"]:row for row in batch if row["on"]>=cutoff})
     session = os.environ.pop("VOICE_NAVER_STATE","")
     # Per-source cursors allow new and previously unavailable boards to catch up.
-    boards = {b["id"]: b for b in bot.CAFES}
+    boards = {b["id"]: b for b in bot.CAFES if not b.get("negative_only")}
     scopes = [None, *boards.values()]
     cursors = dict(old.get("sourceSuccess", {}))
     session = json.loads(session) if session else None

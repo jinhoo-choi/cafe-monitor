@@ -59,6 +59,52 @@ class MemoryQueue:
 
 
 class VerificationRegression(unittest.TestCase):
+    def test_public_cafe_scope_and_serial_search_count(self):
+        module = bot.collector()
+        cafes = module.CAFES
+        added = {'stockschart':'11974608', 'toptrader7':'26347614', 'hantuyon':'29851206',
+                 'pensionstrategy':'31450888', 'tfstock':'31746459', 'jooboomi':'31330340',
+                 'kiwodream':'27305939', 'oilpro1':'31329952', 'gogoplan':'31152992',
+                 'secretbankbook':'31761730'}
+        converted = {'likeusstock':'28497937', 'stocktraining':'29798500'}
+        original = {'ustock', 'wjdrkrjqn', 'dlxogns01', 'engmstudy', 'hayate1', 'moneyinsights'}
+        protected = {'vilab', 'yamizal', 'geobuk2', 'onepieceholicplus', 'pointns', 'divclub'}
+        self.assertEqual(len(cafes), 24)
+        self.assertEqual(len({c['num_id'] for c in cafes}), 24)
+        self.assertEqual(json.loads(Path('negative_policy.json').read_text())['collection']['cafes'], len(cafes))
+        self.assertEqual({c['id'] for c in cafes if c['login_required'] is True}, protected)
+        public = {c['id']:c['num_id'] for c in cafes if c['login_required'] is False}
+        self.assertEqual(set(public), original | set(added) | set(converted))
+        self.assertEqual({k:public[k] for k in added | converted}, added | converted)
+        self.assertEqual({c['id'] for c in cafes if c.get('negative_only')}, set(added))
+
+        for logged_in, expected in [(False, 72), (True, 96)]:
+            page = MagicMock()
+            page.query_selector_all.return_value = []
+            for cafe in cafes:
+                if logged_in or not cafe['login_required']:
+                    module.get_post_list(page, cafe['id'], cafe['num_id'])
+            self.assertEqual(page.goto.call_count, expected)
+            self.assertEqual(page.wait_for_timeout.call_count, expected)
+            self.assertTrue(all(3000 <= c.args[0] <= 6000 for c in page.wait_for_timeout.call_args_list))
+
+    def test_public_denial_never_uses_browser_session(self):
+        import negative_sources as sources
+        module = MagicMock()
+        for cafe in bot.collector().CAFES:
+            if cafe['login_required']:
+                continue
+            post = dict(post_id='101', title='신한투자증권 안내',
+                        url=f"https://cafe.naver.com/f-e/cafes/{cafe['num_id']}/articles/101")
+            for status in (401, 403, 429):
+                record = {}
+                with self.subTest(cafe=cafe['id'], status=status), patch.object(sources.requests, 'get') as get:
+                    get.return_value.status_code = status
+                    self.assertEqual(sources.cafe_detail(module, None, cafe, post, record), ('', {}))
+                    self.assertEqual(record, {'public_unavailable': {f'http_{status}': 1}})
+                    get.assert_called_once()
+        module.get_post_detail.assert_not_called()
+
     def test_unverified_auth_skips_protected_cafe_and_keeps_public_source(self):
         module = MagicMock()
         module.CAFES = [
@@ -104,7 +150,8 @@ class VerificationRegression(unittest.TestCase):
         self.assertEqual(job['input_hash'], queue_module.digest(job['input']))
         self.smtp.assert_not_called()
 
-    def test_one_detail_failure_keeps_later_cafe_and_blog_posts(self):
+    @patch('negative_sources.public_article', return_value=('', 'Timeout'))
+    def test_one_detail_failure_keeps_later_cafe_and_blog_posts(self, public):
         module = MagicMock()
         module.CAFES = [{'id':'offline', 'num_id':'100', 'name':'offline', 'login_required':False}]
         module.get_post_list.return_value = [{'post_id':str(n), 'title':'한국투자증권 문의',
@@ -125,6 +172,7 @@ class VerificationRegression(unittest.TestCase):
         self.assertEqual([r['selected'] for r in job['input']['collection']['coverage']], [2,2])
         browser.return_value.__enter__.return_value.chromium.launch.assert_called_once_with(headless=True, timeout=30000)
         self.assertEqual(module.get_post_detail.call_count, 2)
+        self.assertEqual(public.call_count, 2)
         self.assertEqual(module.get_blog_detail.call_count, 2)
         self.smtp.assert_not_called()
 
@@ -297,7 +345,8 @@ class VerificationRegression(unittest.TestCase):
             posts=module.search_keyword(page,'offline','100','한투')
         self.assertEqual([p['post_id'] for p in posts],['101','103'])
 
-    def test_collection_filters_by_real_article_time_or_holds_unknown_boundary(self):
+    @patch('negative_sources.public_article', return_value=('', 'no_text'))
+    def test_collection_filters_by_real_article_time_or_holds_unknown_boundary(self, public):
         from datetime import datetime,timezone
         instant=datetime(2026,10,17,4,0,tzinfo=timezone.utc)
         for stamp,count,uncertain in [('2026.10.16. 14:47',1,False),('2026.10.16. 12:47',0,False),('',1,True)]:

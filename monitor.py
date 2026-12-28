@@ -126,23 +126,33 @@ COOKIE_FILE = "naver_cookies.json"
 # ─────────────────────────────────────────
 
 CAFES = [
-    # login_required: 2026-07-13 비로그인 실검증 결과 기반
-    #   True  = 회원 전용 열람 카페 (비로그인 시 본문 0자 확인됨)
-    #   False = 비로그인 열람 가능 확인됨
-    {"id": "likeusstock", "num_id": "28497937", "name": "미국주식이 미래다", "login_required": True},   # 미측정(검색0건) - 안전하게 True
+    # False면 쿠키가 없어도 검색한다. 부분 공개 카페의 개별 글은 여전히 열람이 제한될 수 있다.
+    # 2026-12-28 비로그인 본문 확보: likeusstock 5/6, stocktraining 3/6, yamizal 0자.
+    {"id": "likeusstock", "num_id": "28497937", "name": "미국 주식이 미래다", "login_required": False},
     {"id": "vilab",       "num_id": "11525920", "name": "가치투자연구소", "login_required": True},
-    {"id": "yamizal",     "num_id": "30676048", "name": "미국 주식에 미치다", "login_required": True},  # 판정유보 - 안전하게 True
+    {"id": "yamizal",     "num_id": "30676048", "name": "미국 주식에 미치다", "login_required": True},
     {"id": "geobuk2",     "num_id": "26251287", "name": "거북이 투자법", "login_required": True},
     {"id": "ustock",      "num_id": "15112066", "name": "평생주식카페", "login_required": False},
     {"id": "onepieceholicplus", "num_id": "22290117", "name": "월급쟁이 재테크 연구카페", "login_required": True},
     {"id": "pointns",          "num_id": "25873056", "name": "주식투자는 달팽이처럼", "login_required": True},
     {"id": "wjdrkrjqn",        "num_id": "30786704", "name": "정가를 거부하는 사람들", "login_required": False},
-    {"id": "stocktraining",    "num_id": "29798500", "name": "나는 주식트레이더다", "login_required": True},
+    {"id": "stocktraining",    "num_id": "29798500", "name": "나는주식트레이더다", "login_required": False},
     {"id": "dlxogns01",        "num_id": "23676262", "name": "배당 투자자 모임", "login_required": False},
     {"id": "engmstudy",        "num_id": "14028420", "name": "짠돌이카페", "login_required": False},
     {"id": "hayate1",          "num_id": "11560463", "name": "주식광장", "login_required": False},
     {"id": "divclub",          "num_id": "31050378", "name": "배당 투자자 모임", "login_required": True},
     {"id": "moneyinsights",    "num_id": "31449216", "name": "돈이 되는 모든 정보", "login_required": False},
+    # 부정여론봇 전용. 공유 목록을 쓰는 Broker customer voice의 검색 범위는 유지한다.
+    {"id": "stockschart",     "num_id": "11974608", "name": "주식차트 연구소", "login_required": False, "negative_only": True},
+    {"id": "toptrader7",      "num_id": "26347614", "name": "하승훈의 주식투자", "login_required": False, "negative_only": True},
+    {"id": "hantuyon",        "num_id": "29851206", "name": "한투연_한국주식투자자연합회", "login_required": False, "negative_only": True},
+    {"id": "pensionstrategy", "num_id": "31450888", "name": "김성일의 연금·투자연구소", "login_required": False, "negative_only": True},
+    {"id": "tfstock",         "num_id": "31746459", "name": "전황의주식홈트", "login_required": False, "negative_only": True},
+    {"id": "jooboomi",        "num_id": "31330340", "name": "JJB 제도권주식분석 투자카페", "login_required": False, "negative_only": True},
+    {"id": "kiwodream",       "num_id": "27305939", "name": "현명한 은퇴자들", "login_required": False, "negative_only": True},
+    {"id": "oilpro1",         "num_id": "31329952", "name": "오일전문가의 장기투자 공간", "login_required": False, "negative_only": True},
+    {"id": "gogoplan",        "num_id": "31152992", "name": "재테크를 시작하는 사람들", "login_required": False, "negative_only": True},
+    {"id": "secretbankbook",  "num_id": "31761730", "name": "배당 은퇴자 모임", "login_required": False, "negative_only": True},
 ]
 
 KEYWORDS    = list(ALIASES)
