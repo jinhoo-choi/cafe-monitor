@@ -82,29 +82,21 @@ def public_article(cafe, post):
 
 
 def cafe_detail(module, page, cafe, post, record):
-    """Preflight ambiguous titles before opening a browser article. Never use a title alone."""
+    """Try public articles anonymously. A denied read only holds that article."""
     details = {}
-    tried = False
-
-    def anonymous():
-        nonlocal tried
-        tried = True
+    if cafe.get('login_required') is False:
+        # Searches already space out cafes. Pace successive reads within a cafe.
+        if record.get('public_recovered') or record.get('public_unavailable'):
+            page.wait_for_timeout(1000)
         body, info = public_article(cafe, post)
         if body:
             details['date_str'] = info
             record['public_recovered'] = record.get('public_recovered', 0) + 1
-        else:
-            counts = record.setdefault('public_unavailable', {})
-            counts[info] = counts.get(info, 0) + 1
-        return body
-
-    public = cafe.get('login_required') is False
-    title = post['title']
-    if public and OTHER.search(title) and not brand_present(title):
-        body = anonymous()
-        if body:
             return body, details
+        counts = record.setdefault('public_unavailable', {})
+        counts[info] = counts.get(info, 0) + 1
+        # No browser retry with session cookies on access denial or rate limiting.
+        if info in ('http_401', 'http_403', 'http_429'):
+            return '', details
     _, body = module.get_post_detail(page, post['url'], cafe['id'], details=details)
-    if public and not body and not tried:
-        body = anonymous()
     return body, details

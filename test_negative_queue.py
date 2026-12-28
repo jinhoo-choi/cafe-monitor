@@ -437,6 +437,7 @@ class AtomicBrokerSnapshotTests(unittest.TestCase):
         q.request = request
         q.preflight = MagicMock()
         boards = [{'id': 'one', 'num_id': '1'}, {'id': 'two', 'num_id': '2'}]
+        boards.append({'id': 'negative-only', 'num_id': '3', 'negative_only': True})
         bot = SimpleNamespace(KST=timezone.utc, CAFES=boards)
         driver = SimpleNamespace(chromium=SimpleNamespace(launch=MagicMock(
             side_effect=lambda **kwargs: SimpleNamespace(close=lambda: None))))
