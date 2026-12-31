@@ -820,9 +820,10 @@ def get_post_detail(page, post_url, cafe_id, details=None):
 
     return body[:2000], body
 
-def analyze_sentiment(title, body, keyword):
-    _require_paid_engine()
-    prompt = f"""다음은 네이버 카페 게시글입니다.
+
+def _sentiment_prompt(title, body):
+    policy = json.loads(Path(__file__).with_name('negative_policy.json').read_text(encoding='utf-8'))
+    return f"""다음은 네이버 카페 게시글입니다.
 이 게시글이 '한국투자증권(한투/뱅키스/BanKIS)' 자체에 대한 불만·비판·리스크인지 판단하고, 3줄 이내로 요약해주세요.
 
 [제목]
@@ -838,6 +839,7 @@ def analyze_sentiment(title, body, keyword):
 
 ▶ 부정 아님(is_negative: false)으로 판단할 것 — 글 전체 목적과 실제 회사 불만을 먼저 구분한다. 단어 하나나 가벼운 아쉬움만으로 부정 처리하지 않는다:
 - 단순 질문·이벤트 문의·정보 공유·증권사 비교
+- {policy['classification']['recruitment_review']}
 - 계좌·상품 조건과 수수료 절약·면제 방법을 설명하는 정보 공유가 중심이고, 마지막에 가입 제한이 '아쉽다'고 덧붙였을 뿐 실제 문제·부당성·비용 부담을 제기하지 않은 경우 → score=0
 - 단 차분한 말투라도 실제 오류·반복 불편·부당 청구 주장이나 제약·비용 부담에 대한 명시적 비판·개선 요구가 있으면 부정 후보를 유지. '아쉽다' 포함 여부로 일괄 제외하지 않는다
 - 시장 전반 불만 또는 타 증권사 불만
@@ -907,6 +909,10 @@ reply는 같은 카페를 눈팅하는 일반 회원이 댓글 다는 느낌. �
 
 추가 규칙: (1) 고객센터 번호가 필요하면 반드시 "1544-5000"만 사용. 다른 번호는 절대 만들어내지 말 것 (2) [증권 기본 구조]로 설명되지 않는 사안은 함부로 "정상"이라 단정하지 말고, URL·구체적 수치·정책 등 확인 안 된 내용은 "정확한 건 앱이나 고객센터에서 확인해보세요" 수준으로 마무리 (3) 뉴스 공유·사건 사고 글은 "저도 봤는데 좀 당황스럽네요" 같은 가벼운 반응 수준으로, 금감원·보상 등 극단적 표현 금지 (4) 질문글이면 아는 선에서 짧게 + 불확실하면 "정확한 건 직접 확인해보시는 게 나을 것 같아요" (5) 대응 불필요한 경우 그 이유 한 줄 (6) 앱 메뉴명·버튼명·탭 이름 등 구체적 UI 경로는 지어내지 말 것 (7) 회사를 변호·대변하는 논조(예: "실무 영향은 제한적", "직접 책임 구조가 아니라서") 사용 금지 - 이런 표현은 회사 관계자가 쓴 것처럼 보여서 신뢰를 해침."""
 
+
+def analyze_sentiment(title, body, keyword):
+    _require_paid_engine()
+    prompt = _sentiment_prompt(title, body)
     if DRY_RUN:
         return {"is_negative": False, "summary": "DRY_RUN(LLM 미호출)", "score": 0, "reply": ""}
 

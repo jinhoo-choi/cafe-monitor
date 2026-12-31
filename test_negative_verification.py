@@ -281,6 +281,58 @@ class VerificationRegression(unittest.TestCase):
         self.assertIn('명시적 비판',rules['classification']['context_priority'])
         self.assertEqual(rules['score']['threshold'],2)
 
+    def test_recruitment_rule_is_shared_with_sentiment_prompt(self):
+        rules = json.loads(Path('negative_policy.json').read_text(encoding='utf-8'))['classification']
+        self.assertIn('recruitment_review', rules['context_priority'])
+        rule = rules['recruitment_review']
+        for clause in ('재지원자 서류 탈락 소문', 'non_negative·score=0', '이슈 그룹에서 제외',
+                       '법적 분쟁', '공식 언론 보도', '집단 민원', '성차별·부당 채용', '별도의 구체적 불만'):
+            self.assertIn(clause, rule)
+        self.assertIn(rule, bot.collector()._sentiment_prompt('취준 후기', '한투 면접을 봤습니다.'))
+
+    def test_recruitment_diary_excluded_but_specific_complaints_still_broadcast(self):
+        import negative_mail
+
+        # Synthetic, reviewed verdicts exercise validation and the executive HTML without a model call.
+        diary = ('한투 PB 서류에서 탈락했다. 최종 면접에서 떨어지면 재지원 때 서류에서 '
+                 '탈락한다는 소문을 직원은 부인했지만 내 결과를 보니 맞는 것 같다.')
+        cases = [
+            ('[취준일기] 하반기 지원 결산', diary, 'non_negative', 0, 'neutral_other',
+             '지원자는 본인의 탈락 결과를 보고 소문을 믿게 됐다. 채용 기준에 대한 별도 근거는 없다.'),
+            ('면접 후기와 채용 차별 집단 민원', '한투 면접에서 여성 지원자에게 감점한다는 안내를 받고 집단 민원을 냈습니다.',
+             'negative', 5, 'company_reputation', '지원자는 성별 감점 안내를 받았다고 주장했다. 실제 적용 여부는 확인되지 않았다.'),
+            ('취준 중 겪은 주문 문제', '한투 면접을 봤습니다. 한투 앱에서 주문이 실패해 불편했습니다.',
+             'negative', 2, 'order_execution', '취업 준비와 별개로 한투 앱 주문 실패를 호소했다. 원인은 확인되지 않았다.'),
+        ]
+        job, result = fixture(len(cases))
+        for source, row, (title, body, verdict, score, category, summary) in zip(
+                job['input']['items'], result['posts'], cases, strict=True):
+            source.update(bot.item(source['post_id'], title, body, source['url'], 'blog', 'historical'))
+            row.update(verdict=verdict, score=score, category=category, urgency='normal',
+                       reason=summary, summary=summary, reply_draft='', internal_action='본문의 구체적 주장을 확인한다.',
+                       evidence_quotes=[{'field':'body_excerpt', 'quote':body}])
+        job['input_hash'] = result['input_hash'] = queue_module.digest(job['input'])
+        with self.assertRaisesRegex(ValueError, '그룹에 비부정'):
+            bot.validate(job, result)
+        result['groups'] = result['groups'][1:]
+        result['groups'][0].update(issue_key='hiring-discrimination', group_reason='채용 성차별 주장 검수')
+        diary_post, discrimination, order = result['posts']
+        diary_post['score'] = 2
+        with self.assertRaises(jsonschema.ValidationError):
+            bot.validate(job, result)
+        diary_post['score'] = 0
+        inputs, posts = bot.validate(job, result)
+        selected, deferred = bot.selected_groups(result)
+        broadcast = bot.broadcast_groups(result, selected, job)
+        self.assertEqual([g['member_post_ids'] for g in broadcast],
+                         [[discrimination['post_id']], [order['post_id']]])
+        html = negative_mail.render(job, result, inputs, posts, selected, deferred, production=True, executive=True)
+        self.assertNotIn(inputs[diary_post['post_id']]['title'], html)
+        self.assertNotIn(diary_post['summary'], html)
+        self.assertIn(inputs[discrimination['post_id']]['title'], html)
+        self.assertIn(inputs[order['post_id']]['title'], html)
+        self.smtp.assert_not_called()
+
     def setUp(self):
         self.job,self.result=fixture()
         self.queue=MemoryQueue(self.job,self.result)
