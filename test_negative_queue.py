@@ -1,8 +1,10 @@
 """Offline branch-race reproduction; no credentials, network, SMTP or live queue."""
 import copy
+import http.client
+import io
 import json
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 from urllib.parse import unquote, urlsplit, parse_qs
 
 from negative_queue import (BROKER_INDEX, CONFLICT_ATTEMPTS, PREFIX, Queue,
@@ -11,6 +13,49 @@ from negative_queue import (BROKER_INDEX, CONFLICT_ATTEMPTS, PREFIX, Queue,
 
 def batch_path(value):
     return 'broker-voice/batches/' + batch_signature(value) + '.json'
+
+
+class QueueTransportTests(unittest.TestCase):
+    def setUp(self):
+        with patch.dict('os.environ', {'NEGATIVE_QUEUE_TOKEN': 'offline'}):
+            self.q = Queue()
+        self.urlopen = self.enterContext(patch('negative_queue.urllib.request.urlopen'))
+        self.sleep = self.enterContext(patch('negative_queue.time.sleep'))
+
+    def test_batch_get_recovers_after_remote_disconnect(self):
+        self.urlopen.side_effect = [
+            http.client.RemoteDisconnected('Remote end closed connection without response'),
+            io.BytesIO(b'{"type":"file","content":"W10=","sha":"batch-sha"}'),
+        ]
+        self.assertEqual(self.q.get(batch_path([])), ([], 'batch-sha'))
+        self.assertEqual(self.urlopen.call_count, 2)
+        self.assertEqual(self.urlopen.call_args_list[0], self.urlopen.call_args_list[1])
+        self.sleep.assert_called_once_with(1)
+
+    def test_incomplete_response_and_timeout_share_get_budget(self):
+        partial = MagicMock()
+        partial.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b'{')
+        self.urlopen.side_effect = [partial, TimeoutError(), io.BytesIO(b'{"ok":true}')]
+        self.assertEqual(self.q.request('/contents/test'), {'ok': True})
+        self.assertEqual(self.urlopen.call_count, 3)
+        self.assertEqual(self.sleep.call_args_list, [call(1), call(2)])
+
+    def test_get_stops_after_three_transport_failures(self):
+        self.urlopen.side_effect = ConnectionResetError('connection reset')
+        with self.assertRaisesRegex(RuntimeError, '^비공개 큐 네트워크 실패 — 쓰기 자동 재시도 없음$'):
+            self.q.request('/contents/test')
+        self.assertEqual(self.urlopen.call_count, 3)
+        self.assertEqual(self.sleep.call_args_list, [call(1), call(2)])
+
+    def test_disconnected_writes_are_never_replayed(self):
+        for method in ('POST', 'PUT', 'PATCH'):
+            with self.subTest(method=method):
+                self.urlopen.reset_mock()
+                self.urlopen.side_effect = http.client.RemoteDisconnected()
+                with self.assertRaisesRegex(RuntimeError, '쓰기 자동 재시도 없음'):
+                    self.q.request('/test', method, {})
+                self.urlopen.assert_called_once()
+                self.sleep.assert_not_called()
 
 
 class ContentsConflictTests(unittest.TestCase):
