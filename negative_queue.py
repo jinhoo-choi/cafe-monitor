@@ -1,6 +1,7 @@
 """부정여론 검수·운영 비공개 큐. 원문·분석·주소·쿠키의 공개 저장을 금지한다."""
 import base64
 import hashlib
+import http.client
 import json
 import os
 import random
@@ -90,7 +91,7 @@ class Queue:
                     continue
                 raise QueueHTTPError(method, error.code,
                                      error.headers.get('X-GitHub-Request-Id') if error.headers else None) from None
-            except urllib.error.URLError:
+            except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError):
                 if attempt+1 < attempts:
                     time.sleep(attempt+1)
                     continue
